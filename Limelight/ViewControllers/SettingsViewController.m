@@ -324,7 +324,29 @@ BOOL isCustomResolution(CGSize res) {
     [self.scrollView addSubview:editSelector];
     y = CGRectGetMaxY(editSelector.frame) + 8;
 
-    [self addTouchModLabel:@"按键层中五指同时点屏幕可呼出键盘" at:y x:x width:width like:sampleLabel tag:0];
+    y = [self addTouchModLabel:@"按键层中五指同时点屏幕可呼出键盘" at:y x:x width:width like:sampleLabel tag:0];
+    y += 12;
+
+    y = [self addTouchModSwitchTitled:@"右侧快捷面板（从右边缘向左滑出）" key:ML_EDGE_PANEL_KEY on:MLEdgePanelOn() at:y x:x width:width like:sampleLabel];
+    y = [self addTouchModSwitchTitled:@"自定义屏幕按键（在快捷面板里添加和摆放）" key:ML_CUSTOM_KEYS_KEY on:MLCustomKeysOn() at:y x:x width:width like:sampleLabel];
+    y = [self addTouchModSwitchTitled:@"外接键盘 / 手柄" key:ML_EXT_KEYBOARD_KEY on:MLExtKeyboardOn() at:y x:x width:width like:sampleLabel];
+    y = [self addTouchModSwitchTitled:@"iOS 12 键盘直连（按下立刻发送，可以按住不放）" key:ML_FAST_KEYBOARD_KEY on:MLFastKeyboardOn() at:y x:x width:width like:sampleLabel];
+    [self addTouchModLabel:@"键盘直连也适用于键盘模式的蓝牙手柄；MFi 手柄一直照常支持" at:y x:x width:width like:sampleLabel tag:0];
+}
+
+- (CGFloat) addTouchModSwitchTitled:(NSString*)title key:(NSString*)key on:(BOOL)on at:(CGFloat)y x:(CGFloat)x width:(CGFloat)width like:(UILabel*)sample {
+    y = [self addTouchModLabel:title at:y x:x width:width like:sample tag:0];
+    UISegmentedControl* selector = [[UISegmentedControl alloc] initWithItems:@[@"关", @"开"]];
+    selector.frame = CGRectMake(x, y, width, 29);
+    selector.selectedSegmentIndex = on ? 1 : 0;
+    selector.accessibilityIdentifier = key;
+    [selector addTarget:self action:@selector(touchModSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.scrollView addSubview:selector];
+    return CGRectGetMaxY(selector.frame) + 16;
+}
+
+- (void) touchModSwitchChanged:(UISegmentedControl*)selector {
+    [[NSUserDefaults standardUserDefaults] setBool:selector.selectedSegmentIndex == 1 forKey:selector.accessibilityIdentifier];
 }
 
 - (void) touchModDirectTapChanged:(UISegmentedControl*)selector {

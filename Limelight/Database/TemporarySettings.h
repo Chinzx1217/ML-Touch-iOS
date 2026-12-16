@@ -83,6 +83,22 @@ static inline BOOL MLKeyLayer(void) {
     return mode == ML_TOUCH_KEYS_ACTION || mode == ML_TOUCH_KEYS_SHOOTER;
 }
 
+// Switches from the settings page. A switch that was never touched keeps its default.
+#define ML_EDGE_PANEL_KEY     @"mlEdgePanel"      // right-edge strip + shortcut panel (default on)
+#define ML_CUSTOM_KEYS_KEY    @"mlCustomKeysOn"   // own on-screen keys (default off)
+#define ML_EXT_KEYBOARD_KEY   @"mlExtKeyboard"    // external keyboard / keyboard-mode pads (default on)
+#define ML_FAST_KEYBOARD_KEY  @"mlFastKeyboard"   // iOS 12 direct keyboard path (default off)
+
+static inline BOOL MLBoolSetting(NSString* key, BOOL fallback) {
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    return [defaults objectForKey:key] == nil ? fallback : [defaults boolForKey:key];
+}
+
+static inline BOOL MLEdgePanelOn(void) { return MLBoolSetting(ML_EDGE_PANEL_KEY, YES); }
+static inline BOOL MLCustomKeysOn(void) { return MLBoolSetting(ML_CUSTOM_KEYS_KEY, NO); }
+static inline BOOL MLExtKeyboardOn(void) { return MLBoolSetting(ML_EXT_KEYBOARD_KEY, YES); }
+static inline BOOL MLFastKeyboardOn(void) { return MLBoolSetting(ML_FAST_KEYBOARD_KEY, NO); }
+
 // The original on-screen controller is only shown in the original trackpad mode
 static inline BOOL MLOnScreenControllerAllowed(BOOL settingsAbsolute) {
     return !MLEffectiveAbsoluteTouch(settingsAbsolute) && !MLNativeTouch() && !MLKeyLayer();

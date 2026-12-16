@@ -16,6 +16,7 @@
 #import "KeyboardInputField.h"
 #if !TARGET_OS_TV
 #import "MLKeyOverlay.h"
+#import "MLStreamExtras.h"
 #else
 @class MLKeyOverlay;
 #endif
@@ -54,6 +55,12 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 
     // Touch mod: on-screen key layer (keyboard + mouse), nil in the other modes
     MLKeyOverlay* keyOverlay;
+
+#if !TARGET_OS_TV
+    // Touch mod: right-edge shortcut panel and own on-screen keys (every mode)
+    MLXEdgePanel* edgePanel;
+    MLXCustomKeysView* customKeys;
+#endif
 
     id<UserInteractionDelegate> interactionDelegate;
     NSTimer* interactionTimer;
@@ -161,10 +168,69 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         [x1mouse start];
     }
     
+#if !TARGET_OS_TV
+    [self setupStreamExtras];
+#endif
+
     // This is critical to ensure keyboard events are delivered to this
     // StreamView and not our parent UIView, especially on tvOS.
     [self becomeFirstResponder];
 }
+
+#if !TARGET_OS_TV
+// Touch mod: views that sit above the stream in every control mode. Fingers on
+// them never reach the PC; all other fingers go on as before.
+- (void)setupStreamExtras {
+    __weak StreamView* weakSelf = self;
+
+    customKeys = [[MLXCustomKeysView alloc] initWithFrame:self.bounds];
+    customKeys.hidden = !MLCustomKeysOn();
+    customKeys.editingChanged = ^(BOOL editing) {
+        // Nothing may stay held on the PC while keys are being arranged
+        StreamView* strongSelf = weakSelf;
+        if (editing && strongSelf != nil) {
+            [strongSelf->keyOverlay releaseAll];
+        }
+    };
+    [self addSubview:customKeys];
+
+    if (MLEdgePanelOn()) {
+        edgePanel = [[MLXEdgePanel alloc] initWithFrame:self.bounds];
+        edgePanel.customKeys = customKeys;
+        edgePanel.toggleKeyboard = ^{
+            [weakSelf mlToggleKeyboard];
+        };
+        edgePanel.customKeysSwitched = ^(BOOL on) {
+            StreamView* strongSelf = weakSelf;
+            if (strongSelf == nil) {
+                return;
+            }
+            if (!on) {
+                [strongSelf->customKeys releaseAll];
+                strongSelf->customKeys.editing = NO;
+            }
+            strongSelf->customKeys.hidden = !on;
+        };
+        [self addSubview:edgePanel];
+    }
+
+    // iOS 12 direct keyboard path (settings switch)
+    BOOL fast = MLExtKeyboardOn() && MLFastKeyboardOn() && MLXInstallHardwareKeys();
+    MLXSetHardwareKeysLive(fast);
+    Log(LOG_I, @"Touch mod: edge panel %d, custom keys %d, keyboard %d, direct keyboard %d",
+        MLEdgePanelOn(), MLCustomKeysOn(), MLExtKeyboardOn(), fast);
+}
+
+- (void)willMoveToWindow:(UIWindow *)newWindow {
+    [super willMoveToWindow:newWindow];
+    if (newWindow == nil) {
+        // The stream is going away: let go of everything held on the PC
+        MLXSetHardwareKeysLive(NO);
+        [customKeys releaseAll];
+        MLXSendPadState();
+    }
+}
+#endif
 
 - (void)startInteractionTimer {
     // Restart user interaction tracking
@@ -573,41 +639,47 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         }
 
         if ([[event allTouches] count] == keyboardFingers) {
-            if (isInputingText) {
-                Log(LOG_D, @"Closing the keyboard");
-                [keyInputField resignFirstResponder];
-                isInputingText = false;
-            } else {
-                Log(LOG_D, @"Opening the keyboard");
-                // Prepare the textbox used to capture keyboard events.
-                keyInputField.delegate = self;
-                keyInputField.text = @"0";
-#if !TARGET_OS_TV
-                // Prepare the toolbar above the keyboard for more options
-                UIToolbar *customToolbarView = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, self.bounds.size.width, 44)];
-                
-                UIBarButtonItem *doneBarButton = [self createButtonWithImageNamed:@"DoneIcon.png" backgroundColor:[UIColor clearColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x00 isToggleable:NO];
-                UIBarButtonItem *windowsBarButton = [self createButtonWithImageNamed:@"WindowsIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x5B isToggleable:YES];
-                UIBarButtonItem *tabBarButton = [self createButtonWithImageNamed:@"TabIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x09 isToggleable:NO];
-                UIBarButtonItem *shiftBarButton = [self createButtonWithImageNamed:@"ShiftIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA0 isToggleable:YES];
-                UIBarButtonItem *escapeBarButton = [self createButtonWithImageNamed:@"EscapeIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x1B isToggleable:NO];
-                UIBarButtonItem *controlBarButton = [self createButtonWithImageNamed:@"ControlIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA2 isToggleable:YES];
-                UIBarButtonItem *altBarButton = [self createButtonWithImageNamed:@"AltIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA4 isToggleable:YES];
-                UIBarButtonItem *deleteBarButton = [self createButtonWithImageNamed:@"DeleteIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x2E isToggleable:NO];
-                UIBarButtonItem *flexibleSpace = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
-                
-                [customToolbarView setItems:[NSArray arrayWithObjects:doneBarButton, windowsBarButton, escapeBarButton, tabBarButton, shiftBarButton, controlBarButton, altBarButton, deleteBarButton, flexibleSpace, nil]];
-                keyInputField.inputAccessoryView = customToolbarView;
-#endif
-                [keyInputField becomeFirstResponder];
-                [keyInputField addTarget:self action:@selector(onKeyboardPressed:) forControlEvents:UIControlEventEditingChanged];
-                
-                // Undo causes issues for our state management, so turn it off
-                [keyInputField.undoManager disableUndoRegistration];
-                
-                isInputingText = true;
-            }
+            [self mlToggleKeyboard];
         }
+    }
+}
+
+// Opens the on-screen keyboard, or closes it when it is open. Used by the
+// keyboard finger gesture and by the edge panel's keyboard button.
+- (void)mlToggleKeyboard {
+    if (isInputingText) {
+        Log(LOG_D, @"Closing the keyboard");
+        [keyInputField resignFirstResponder];
+        isInputingText = false;
+    } else {
+        Log(LOG_D, @"Opening the keyboard");
+        // Prepare the textbox used to capture keyboard events.
+        keyInputField.delegate = self;
+        keyInputField.text = @"0";
+#if !TARGET_OS_TV
+        // Prepare the toolbar above the keyboard for more options
+        UIToolbar *customToolbarView = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, self.bounds.size.width, 44)];
+        
+        UIBarButtonItem *doneBarButton = [self createButtonWithImageNamed:@"DoneIcon.png" backgroundColor:[UIColor clearColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x00 isToggleable:NO];
+        UIBarButtonItem *windowsBarButton = [self createButtonWithImageNamed:@"WindowsIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x5B isToggleable:YES];
+        UIBarButtonItem *tabBarButton = [self createButtonWithImageNamed:@"TabIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x09 isToggleable:NO];
+        UIBarButtonItem *shiftBarButton = [self createButtonWithImageNamed:@"ShiftIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA0 isToggleable:YES];
+        UIBarButtonItem *escapeBarButton = [self createButtonWithImageNamed:@"EscapeIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x1B isToggleable:NO];
+        UIBarButtonItem *controlBarButton = [self createButtonWithImageNamed:@"ControlIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA2 isToggleable:YES];
+        UIBarButtonItem *altBarButton = [self createButtonWithImageNamed:@"AltIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA4 isToggleable:YES];
+        UIBarButtonItem *deleteBarButton = [self createButtonWithImageNamed:@"DeleteIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x2E isToggleable:NO];
+        UIBarButtonItem *flexibleSpace = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
+        
+        [customToolbarView setItems:[NSArray arrayWithObjects:doneBarButton, windowsBarButton, escapeBarButton, tabBarButton, shiftBarButton, controlBarButton, altBarButton, deleteBarButton, flexibleSpace, nil]];
+        keyInputField.inputAccessoryView = customToolbarView;
+#endif
+        [keyInputField becomeFirstResponder];
+        [keyInputField addTarget:self action:@selector(onKeyboardPressed:) forControlEvents:UIControlEventEditingChanged];
+        
+        // Undo causes issues for our state management, so turn it off
+        [keyInputField.undoManager disableUndoRegistration];
+        
+        isInputingText = true;
     }
 }
 
@@ -782,6 +854,12 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
     BOOL handled = NO;
     
+#if !TARGET_OS_TV
+    if (!MLExtKeyboardOn()) {
+        [super pressesBegan:presses withEvent:event];
+        return;
+    }
+#endif
     if (@available(iOS 13.4, tvOS 13.4, *)) {
         for (UIPress* press in presses) {
             // For now, we'll treated it as handled if we handle at least one of the
@@ -1115,6 +1193,13 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 
 - (NSArray<UIKeyCommand *> *)keyCommands
 {
+#if !TARGET_OS_TV
+    // Touch mod: external keyboard switched off, or the iOS 12 direct path
+    // already sends every key (these commands would only double them)
+    if (!MLExtKeyboardOn() || MLXHardwareKeysCapturing()) {
+        return @[];
+    }
+#endif
     NSString *charset = @"qwertyuiopasdfghjklzxcvbnm1234567890\t§[]\\'\"/.,`<>-´ç+`¡'º;ñ= ";
     
     NSMutableArray<UIKeyCommand *> * commands = [NSMutableArray<UIKeyCommand *> array];
