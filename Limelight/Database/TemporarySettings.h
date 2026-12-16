@@ -99,6 +99,22 @@ static inline BOOL MLCustomKeysOn(void) { return MLBoolSetting(ML_CUSTOM_KEYS_KE
 static inline BOOL MLExtKeyboardOn(void) { return MLBoolSetting(ML_EXT_KEYBOARD_KEY, YES); }
 static inline BOOL MLFastKeyboardOn(void) { return MLBoolSetting(ML_FAST_KEYBOARD_KEY, NO); }
 
+// Gamepad the PC sees: 0 = Xbox 360 (XInput, default), 1 = PlayStation DS4 (DirectInput games)
+#define ML_PAD_TYPE_KEY       @"mlPadType"
+static inline BOOL MLPadTypePS(void) { return [[NSUserDefaults standardUserDefaults] integerForKey:ML_PAD_TYPE_KEY] == 1; }
+
+// Stream resolution: 0 = as on the settings page, 1 = this device's own screen, 2 = the PC's (1920x1080)
+#define ML_RES_FOLLOW_KEY     @"mlResFollow"
+static inline NSInteger MLResFollow(void) { return [[NSUserDefaults standardUserDefaults] integerForKey:ML_RES_FOLLOW_KEY]; }
+
+// Device screen in landscape pixels (iPad mini 2: 2048x1536)
+static inline CGSize MLDeviceStreamSize(void) {
+    CGSize native = [UIScreen mainScreen].nativeBounds.size;
+    CGFloat w = MAX(native.width, native.height), h = MIN(native.width, native.height);
+    // Encoders want even sizes
+    return CGSizeMake(((int)w) & ~1, ((int)h) & ~1);
+}
+
 // The original on-screen controller is only shown in the original trackpad mode
 static inline BOOL MLOnScreenControllerAllowed(BOOL settingsAbsolute) {
     return !MLEffectiveAbsoluteTouch(settingsAbsolute) && !MLNativeTouch() && !MLKeyLayer();

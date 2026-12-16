@@ -3,14 +3,17 @@
 //  Moonlight (touch mod)
 //
 //  Things that work in every control mode during a stream:
-//   - a thin see-through strip on the right edge; swipe it (or tap it) and a
-//     shortcut panel slides out: keyboard, Windows key, Alt+F4, copy, paste,
-//     Task Manager and more
+//   - a small handle on the screen edge. Swipe it inwards and a side bar slides
+//     out (a tap does nothing, so it can't open by accident). Long-press the
+//     handle to move it up/down or over to the other edge.
+//   - the side bar: latency, keyboard (long press = see-through keyboard),
+//     Windows key, Alt+Tab that can be tapped again and again, more shortcuts
+//     behind one button, own on-screen keys, picture settings that apply with a
+//     quick reconnect, gamepad type, and ending the stream
 //   - own on-screen keys (off by default): keyboard keys, mouse buttons or
 //     gamepad buttons, added and moved wherever wanted
-//   - a direct path for hardware keyboards on iOS 12 (off by default): every
-//     key press and release goes to the PC the moment it happens, keys can be
-//     held, and keyboard-mode Bluetooth pads work the same way
+//   - the row above the system keyboard can be edited
+//   - a direct path for hardware keyboards on iOS 12 (off by default)
 //
 //  Like MLKeyOverlay.h, everything lives in this header and only StreamView.m
 //  imports it, so the Xcode project needs no new file.
@@ -81,12 +84,39 @@ static inline void MLXSendCombo(NSArray<NSNumber*>* keys) {
     });
 }
 
+// Every key the pickers offer: name and Windows key code
+static NSArray<NSArray*>* MLXKeyboardKeyList(void) {
+    NSMutableArray* list = [[NSMutableArray alloc] init];
+    [list addObjectsFromArray:@[@[@"Esc", @0x1B], @[@"Tab", @0x09], @[@"Enter", @0x0D], @[@"空格", @0x20],
+                                @[@"⌫", @0x08], @[@"Del", @0x2E], @[@"Shift", @0xA0], @[@"Ctrl", @0xA2],
+                                @[@"Alt", @0xA4], @[@"Win", @0x5B], @[@"↑", @0x26], @[@"↓", @0x28],
+                                @[@"←", @0x25], @[@"→", @0x27], @[@"Home", @0x24], @[@"End", @0x23],
+                                @[@"PgUp", @0x21], @[@"PgDn", @0x22], @[@"Ins", @0x2D], @[@"PrtSc", @0x2C],
+                                @[@"Caps", @0x14], @[@"`", @0xC0], @[@"-", @0xBD], @[@"=", @0xBB]]];
+    for (unichar c = 'A'; c <= 'Z'; c++) {
+        [list addObject:@[[NSString stringWithCharacters:&c length:1], @(c)]];
+    }
+    for (unichar c = '0'; c <= '9'; c++) {
+        [list addObject:@[[NSString stringWithCharacters:&c length:1], @(c)]];
+    }
+    for (int f = 1; f <= 12; f++) {
+        [list addObject:@[[NSString stringWithFormat:@"F%d", f], @(0x6F + f)]];
+    }
+    return list;
+}
+
+#pragma mark - Look
+
+static inline UIColor* MLXAccent(void) { return [UIColor colorWithRed:0.20 green:0.62 blue:1.00 alpha:1.0]; }
+static inline UIColor* MLXTileColor(void) { return [UIColor colorWithWhite:1.0 alpha:0.10]; }
+
 #pragma mark - On-screen gamepad buttons
 
 // The buttons of the own on-screen keys are one extra gamepad on the PC. It takes
 // player 1 when no real pad is connected, otherwise the next free player.
 static int mlxPadFlags;
 static unsigned char mlxPadLT, mlxPadRT;
+static BOOL mlxPadArrived;
 
 static inline void MLXSendPadState(void) {
     int physical = 0;
@@ -97,6 +127,14 @@ static inline void MLXSendPadState(void) {
     }
     short number = (short)MIN(physical, 3);
     short mask = (short)((1 << number) | ((1 << MIN(physical, 4)) - 1));
+    if (!mlxPadArrived) {
+        // Tell the PC which kind of pad this is (Xbox or PlayStation)
+        LiSendControllerArrivalEvent((uint8_t)number, (uint16_t)mask, MLPadTypePS() ? LI_CTYPE_PS : LI_CTYPE_XBOX,
+                                     A_FLAG | B_FLAG | X_FLAG | Y_FLAG | UP_FLAG | DOWN_FLAG | LEFT_FLAG | RIGHT_FLAG |
+                                     LB_FLAG | RB_FLAG | PLAY_FLAG | BACK_FLAG | LS_CLK_FLAG | RS_CLK_FLAG | SPECIAL_FLAG,
+                                     LI_CCAP_ANALOG_TRIGGERS);
+        mlxPadArrived = YES;
+    }
     LiSendMultiControllerEvent(number, mask, mlxPadFlags, mlxPadLT, mlxPadRT, 0, 0, 0, 0);
 }
 
@@ -272,13 +310,17 @@ static inline BOOL MLXHardwareKeysCapturing(void) {
     return mlxHWLive;
 }
 
-#pragma mark - Panel button
+#pragma mark - Button
 
 @interface MLXButton : UIButton
 @property (nonatomic, copy) void (^tapped)(void);
+@property (nonatomic, copy) void (^longPressed)(void);
+@property (nonatomic) BOOL chosen;     // chips: the selected choice
 @end
 
-@implementation MLXButton
+@implementation MLXButton {
+    BOOL _longFired;
+}
 
 + (MLXButton*)buttonTitled:(NSString*)title tapped:(void (^)(void))tapped {
     MLXButton* button = [MLXButton buttonWithType:UIButtonTypeCustom];
@@ -287,21 +329,114 @@ static inline BOOL MLXHardwareKeysCapturing(void) {
     [button setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.5] forState:UIControlStateHighlighted];
     button.titleLabel.font = [UIFont boldSystemFontOfSize:15];
     button.titleLabel.adjustsFontSizeToFitWidth = YES;
-    button.titleLabel.minimumScaleFactor = 0.6;
-    button.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.14];
-    button.layer.cornerRadius = 10;
+    button.titleLabel.minimumScaleFactor = 0.55;
+    button.titleLabel.numberOfLines = 2;
+    button.titleLabel.textAlignment = NSTextAlignmentCenter;
+    button.backgroundColor = MLXTileColor();
+    button.layer.cornerRadius = 12;
     button.tapped = tapped;
     [button addTarget:button action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
+    [button addTarget:button action:@selector(startPress) forControlEvents:UIControlEventTouchDown];
     return button;
 }
 
+- (void)startPress {
+    _longFired = NO;
+    if (self.longPressed != nil) {
+        [self performSelector:@selector(fireLong) withObject:nil afterDelay:0.5];
+    }
+}
+
+- (void)fireLong {
+    if (self.isTracking && self.longPressed != nil) {
+        _longFired = YES;
+        self.longPressed();
+    }
+}
+
 - (void)fire {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fireLong) object:nil];
+    if (_longFired) {
+        return;
+    }
     if (self.tapped != nil) {
         self.tapped();
     }
 }
 
+- (void)setChosen:(BOOL)chosen {
+    _chosen = chosen;
+    self.backgroundColor = chosen ? MLXAccent() : MLXTileColor();
+}
+
 @end
+
+#pragma mark - Key picker (shared)
+
+// A sheet over the screen with a grid of keys. multi = several can be on/off
+// (for the keyboard row), otherwise the first tap picks one and closes.
+static void MLXShowKeyPicker(UIView* host, NSString* title, NSArray<NSArray*>* items, NSSet<NSNumber*>* chosen,
+                             BOOL multi, void (^picked)(NSString* name, NSInteger code, BOOL on), void (^closed)(void)) {
+    UIView* shade = [[UIView alloc] initWithFrame:host.bounds];
+    shade.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    shade.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
+    shade.layer.zPosition = 3000;
+
+    CGFloat boxW = MIN(host.bounds.size.width - 30, 680);
+    CGFloat boxH = MIN(host.bounds.size.height - 50, 480);
+    UIView* box = [[UIView alloc] initWithFrame:CGRectMake((host.bounds.size.width - boxW) / 2, (host.bounds.size.height - boxH) / 2, boxW, boxH)];
+    box.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
+    box.backgroundColor = [UIColor colorWithRed:0.07 green:0.08 blue:0.11 alpha:0.97];
+    box.layer.cornerRadius = 18;
+    [shade addSubview:box];
+
+    UILabel* label = [[UILabel alloc] initWithFrame:CGRectMake(18, 12, boxW - 140, 34)];
+    label.text = title;
+    label.textColor = [UIColor whiteColor];
+    label.font = [UIFont boldSystemFontOfSize:17];
+    [box addSubview:label];
+
+    __weak UIView* weakShade = shade;
+    MLXButton* done = [MLXButton buttonTitled:multi ? @"完成" : @"取消" tapped:^{
+        [weakShade removeFromSuperview];
+        if (closed != nil) {
+            closed();
+        }
+    }];
+    done.frame = CGRectMake(boxW - 108, 12, 90, 34);
+    done.backgroundColor = multi ? MLXAccent() : MLXTileColor();
+    [box addSubview:done];
+
+    UIScrollView* scroll = [[UIScrollView alloc] initWithFrame:CGRectMake(14, 58, boxW - 28, boxH - 70)];
+    [box addSubview:scroll];
+    CGFloat cell = 72, gap = 8;
+    NSInteger perRow = MAX(1, (NSInteger)((scroll.bounds.size.width + gap) / (cell + gap)));
+    for (NSUInteger i = 0; i < items.count; i++) {
+        NSString* name = items[i][0];
+        NSInteger code = [items[i][1] integerValue];
+        MLXButton* button = [MLXButton buttonTitled:name tapped:nil];
+        __weak MLXButton* weakButton = button;
+        button.tapped = ^{
+            if (multi) {
+                weakButton.chosen = !weakButton.chosen;
+                picked(name, code, weakButton.chosen);
+            }
+            else {
+                picked(name, code, YES);
+                [weakShade removeFromSuperview];
+                if (closed != nil) {
+                    closed();
+                }
+            }
+        };
+        button.chosen = [chosen containsObject:@(code)];
+        button.frame = CGRectMake((i % perRow) * (cell + gap), (i / perRow) * (46 + gap), cell, 46);
+        [scroll addSubview:button];
+    }
+    NSInteger rows = (items.count + perRow - 1) / perRow;
+    scroll.contentSize = CGSizeMake(scroll.bounds.size.width, rows * (46 + gap));
+    [host addSubview:shade];
+}
 
 #pragma mark - Own on-screen keys
 
@@ -340,7 +475,6 @@ static NSString* const MLXCustomKeysStore = @"mlCustomKeys";
         self.backgroundColor = [UIColor clearColor];
         self.multipleTouchEnabled = YES;
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        self.layer.zPosition = 1100;
         _keys = [[NSMutableArray alloc] init];
         [self load];
     }
@@ -408,7 +542,7 @@ static NSString* const MLXCustomKeysStore = @"mlCustomKeys";
 - (void)addKeyType:(NSInteger)type code:(NSInteger)code title:(NSString*)title {
     MLXCustomKey* key = [self makeKeyType:type code:code title:title];
     // New keys start in the middle, a little apart from the last one
-    key.nx = 0.5 + 0.04 * (CGFloat)((_keys.count - 1) % 5) - 0.08;
+    key.nx = 0.42 + 0.04 * (CGFloat)((_keys.count - 1) % 5);
     key.ny = 0.45;
     _selected = key;
     [self restyle];
@@ -427,8 +561,7 @@ static NSString* const MLXCustomKeysStore = @"mlCustomKeys";
     }
     UIColor* border;
     if (_editing) {
-        border = key == _selected ? [UIColor colorWithRed:0.3 green:0.85 blue:1.0 alpha:1.0]
-                                  : [UIColor colorWithRed:1.0 green:0.85 blue:0.2 alpha:0.9];
+        border = key == _selected ? MLXAccent() : [UIColor colorWithRed:1.0 green:0.85 blue:0.2 alpha:0.9];
     }
     else {
         border = [UIColor colorWithWhite:1.0 alpha:0.55];
@@ -456,8 +589,15 @@ static NSString* const MLXCustomKeysStore = @"mlCustomKeys";
         key.layer.cornerRadius = r;
         key.font = [UIFont boldSystemFontOfSize:MAX(11.0, r * 0.55)];
     }
-    _bar.frame = CGRectMake((w - 640) / 2, 16, 640, 44);
-    _hint.frame = CGRectMake(0, 70, w, 22);
+    CGFloat barW = MIN(w - 20, 600);
+    _bar.frame = CGRectMake((w - barW) / 2, 16, barW, 44);
+    CGFloat bw = (barW - 50) / 6;
+    NSInteger i = 0;
+    for (UIView* button in _bar.subviews) {
+        button.frame = CGRectMake(i * (bw + 10), 0, bw, 44);
+        i++;
+    }
+    _hint.frame = CGRectMake(10, 66, w - 20, 22);
 }
 
 #pragma mark Pressing
@@ -596,36 +736,50 @@ static NSString* const MLXCustomKeysStore = @"mlCustomKeys";
 
 - (void)buildBar {
     _bar = [[UIView alloc] init];
-    NSArray* titles = @[@"＋键盘/鼠标键", @"＋手柄键", @"变大", @"变小", @"删除", @"完成"];
-    CGFloat x = 0;
-    CGFloat widths[] = {130, 100, 80, 80, 90, 100};
+    NSArray* titles = @[@"＋键盘/鼠标", @"＋手柄键", @"变大", @"变小", @"删除", @"完成"];
     __weak MLXCustomKeysView* weakSelf = self;
     for (NSUInteger i = 0; i < titles.count; i++) {
         NSUInteger which = i;
         MLXButton* button = [MLXButton buttonTitled:titles[i] tapped:^{
             [weakSelf barTapped:which];
         }];
-        button.frame = CGRectMake(x, 0, widths[i], 44);
-        button.backgroundColor = which == 5 ? [UIColor colorWithRed:0.15 green:0.5 blue:0.9 alpha:0.9]
-                                            : [UIColor colorWithWhite:0.15 alpha:0.9];
+        button.backgroundColor = which == 5 ? MLXAccent() : [UIColor colorWithWhite:0.15 alpha:0.92];
         [_bar addSubview:button];
-        x += widths[i] + 10;
     }
     [self addSubview:_bar];
 
     _hint = [[UILabel alloc] init];
     _hint.text = @"拖动按键放到想要的位置 · 点一下选中（蓝框）再按变大/变小/删除";
     _hint.textAlignment = NSTextAlignmentCenter;
-    _hint.textColor = [UIColor colorWithWhite:1.0 alpha:0.8];
+    _hint.textColor = [UIColor colorWithWhite:1.0 alpha:0.85];
     _hint.font = [UIFont systemFontOfSize:14];
+    _hint.adjustsFontSizeToFitWidth = YES;
     _hint.userInteractionEnabled = NO;
     [self addSubview:_hint];
 }
 
 - (void)barTapped:(NSUInteger)which {
+    __weak MLXCustomKeysView* weakSelf = self;
     switch (which) {
-        case 0: [self showPicker:MLX_TYPE_KEY]; break;
-        case 1: [self showPicker:MLX_TYPE_PAD]; break;
+        case 0: {
+            NSMutableArray* items = [@[@[@"左键", @(MLX_MOUSE_LEFT)], @[@"右键", @(MLX_MOUSE_RIGHT)], @[@"中键", @(MLX_MOUSE_MIDDLE)]] mutableCopy];
+            [items addObjectsFromArray:MLXKeyboardKeyList()];
+            MLXShowKeyPicker(self, @"选一个键盘 / 鼠标按键", items, nil, NO, ^(NSString* name, NSInteger code, BOOL on) {
+                [weakSelf addKeyType:MLX_TYPE_KEY code:code title:name];
+            }, nil);
+            break;
+        }
+        case 1: {
+            NSArray* items = @[@[@"A", @(A_FLAG)], @[@"B", @(B_FLAG)], @[@"X", @(X_FLAG)], @[@"Y", @(Y_FLAG)],
+                               @[@"LB", @(LB_FLAG)], @[@"RB", @(RB_FLAG)], @[@"LT", @(MLX_PAD_LT)], @[@"RT", @(MLX_PAD_RT)],
+                               @[@"↑", @(UP_FLAG)], @[@"↓", @(DOWN_FLAG)], @[@"←", @(LEFT_FLAG)], @[@"→", @(RIGHT_FLAG)],
+                               @[@"Start", @(PLAY_FLAG)], @[@"Back", @(BACK_FLAG)], @[@"L3", @(LS_CLK_FLAG)], @[@"R3", @(RS_CLK_FLAG)],
+                               @[@"Home", @(SPECIAL_FLAG)]];
+            MLXShowKeyPicker(self, @"选一个手柄按键", items, nil, NO, ^(NSString* name, NSInteger code, BOOL on) {
+                [weakSelf addKeyType:MLX_TYPE_PAD code:code title:name];
+            }, nil);
+            break;
+        }
         case 2: case 3:
             if (_selected != nil) {
                 _selected.size = MAX(40, MIN(140, _selected.size + (which == 2 ? 12 : -12)));
@@ -647,242 +801,455 @@ static NSString* const MLXCustomKeysStore = @"mlCustomKeys";
     }
 }
 
-#pragma mark Picker
+@end
 
-- (void)showPicker:(NSInteger)type {
-    NSArray* items;
-    if (type == MLX_TYPE_PAD) {
-        items = @[@[@"A", @(A_FLAG)], @[@"B", @(B_FLAG)], @[@"X", @(X_FLAG)], @[@"Y", @(Y_FLAG)],
-                  @[@"LB", @(LB_FLAG)], @[@"RB", @(RB_FLAG)], @[@"LT", @(MLX_PAD_LT)], @[@"RT", @(MLX_PAD_RT)],
-                  @[@"↑", @(UP_FLAG)], @[@"↓", @(DOWN_FLAG)], @[@"←", @(LEFT_FLAG)], @[@"→", @(RIGHT_FLAG)],
-                  @[@"Start", @(PLAY_FLAG)], @[@"Back", @(BACK_FLAG)], @[@"L3", @(LS_CLK_FLAG)], @[@"R3", @(RS_CLK_FLAG)],
-                  @[@"Home", @(SPECIAL_FLAG)]];
-    }
-    else {
-        NSMutableArray* list = [[NSMutableArray alloc] init];
-        [list addObjectsFromArray:@[@[@"左键", @(MLX_MOUSE_LEFT)], @[@"右键", @(MLX_MOUSE_RIGHT)], @[@"中键", @(MLX_MOUSE_MIDDLE)],
-                                    @[@"空格", @0x20], @[@"Enter", @0x0D], @[@"Esc", @0x1B], @[@"Tab", @0x09],
-                                    @[@"Shift", @0xA0], @[@"Ctrl", @0xA2], @[@"Alt", @0xA4], @[@"Win", @0x5B],
-                                    @[@"⌫", @0x08], @[@"Del", @0x2E],
-                                    @[@"↑", @0x26], @[@"↓", @0x28], @[@"←", @0x25], @[@"→", @0x27]]];
-        for (unichar c = 'A'; c <= 'Z'; c++) {
-            [list addObject:@[[NSString stringWithCharacters:&c length:1], @(c)]];
+#pragma mark - See-through keyboard
+
+// A full keyboard drawn over the bottom of the stream. Keys are held for as
+// long as the finger stays on them (games can use it), several at once.
+// Shift / Ctrl / Alt / Win latch: tap one, then the next key gets it.
+@interface MLXGlassKeyboard : UIView
+@property (nonatomic, copy) void (^closed)(void);
+- (void)releaseAll;
+@end
+
+@implementation MLXGlassKeyboard {
+    NSMutableArray<UILabel*>* _keys;
+    NSMapTable<UITouch*, UILabel*>* _fingers;
+    NSMutableSet<NSNumber*>* _latched;
+}
+
+static NSArray* MLXGlassRows(void) {
+    // name, Windows key, width units
+    return @[
+        @[@[@"Esc", @0x1B, @1], @[@"1", @0x31, @1], @[@"2", @0x32, @1], @[@"3", @0x33, @1], @[@"4", @0x34, @1], @[@"5", @0x35, @1], @[@"6", @0x36, @1], @[@"7", @0x37, @1], @[@"8", @0x38, @1], @[@"9", @0x39, @1], @[@"0", @0x30, @1], @[@"-", @0xBD, @1], @[@"=", @0xBB, @1], @[@"⌫", @0x08, @1.5]],
+        @[@[@"Tab", @0x09, @1.5], @[@"Q", @0x51, @1], @[@"W", @0x57, @1], @[@"E", @0x45, @1], @[@"R", @0x52, @1], @[@"T", @0x54, @1], @[@"Y", @0x59, @1], @[@"U", @0x55, @1], @[@"I", @0x49, @1], @[@"O", @0x4F, @1], @[@"P", @0x50, @1], @[@"[", @0xDB, @1], @[@"]", @0xDD, @1], @[@"\\", @0xDC, @1]],
+        @[@[@"Caps", @0x14, @1.75], @[@"A", @0x41, @1], @[@"S", @0x53, @1], @[@"D", @0x44, @1], @[@"F", @0x46, @1], @[@"G", @0x47, @1], @[@"H", @0x48, @1], @[@"J", @0x4A, @1], @[@"K", @0x4B, @1], @[@"L", @0x4C, @1], @[@";", @0xBA, @1], @[@"'", @0xDE, @1], @[@"Enter", @0x0D, @1.75]],
+        @[@[@"Shift", @0xA0, @2.25], @[@"Z", @0x5A, @1], @[@"X", @0x58, @1], @[@"C", @0x43, @1], @[@"V", @0x56, @1], @[@"B", @0x42, @1], @[@"N", @0x4E, @1], @[@"M", @0x4D, @1], @[@",", @0xBC, @1], @[@".", @0xBE, @1], @[@"/", @0xBF, @1], @[@"↑", @0x26, @1], @[@"Del", @0x2E, @1.25]],
+        @[@[@"Ctrl", @0xA2, @1.5], @[@"Win", @0x5B, @1.25], @[@"Alt", @0xA4, @1.25], @[@"空格", @0x20, @5.5], @[@"←", @0x25, @1], @[@"↓", @0x28, @1], @[@"→", @0x27, @1], @[@"收起", @0, @1.5]],
+    ];
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.22];
+        self.multipleTouchEnabled = YES;
+        self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+        _keys = [[NSMutableArray alloc] init];
+        _latched = [[NSMutableSet alloc] init];
+        _fingers = [NSMapTable mapTableWithKeyOptions:(NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality)
+                                         valueOptions:NSPointerFunctionsStrongMemory];
+        for (NSArray* row in MLXGlassRows()) {
+            for (NSArray* item in row) {
+                UILabel* key = [[UILabel alloc] init];
+                key.text = item[0];
+                key.tag = [item[1] integerValue];
+                key.textAlignment = NSTextAlignmentCenter;
+                key.textColor = [UIColor colorWithWhite:1.0 alpha:0.92];
+                key.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
+                key.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
+                key.layer.borderWidth = 1;
+                key.layer.cornerRadius = 7;
+                key.clipsToBounds = YES;
+                key.adjustsFontSizeToFitWidth = YES;
+                key.minimumScaleFactor = 0.5;
+                [_keys addObject:key];
+                [self addSubview:key];
+            }
         }
-        for (unichar c = '0'; c <= '9'; c++) {
-            [list addObject:@[[NSString stringWithCharacters:&c length:1], @(c)]];
-        }
-        for (int f = 1; f <= 12; f++) {
-            [list addObject:@[[NSString stringWithFormat:@"F%d", f], @(0x6F + f)]];
-        }
-        items = list;
     }
+    return self;
+}
 
-    UIView* shade = [[UIView alloc] initWithFrame:self.bounds];
-    shade.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    shade.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.6];
-
-    CGFloat boxW = MIN(self.bounds.size.width - 40, 680);
-    CGFloat boxH = MIN(self.bounds.size.height - 60, 470);
-    UIView* box = [[UIView alloc] initWithFrame:CGRectMake((self.bounds.size.width - boxW) / 2, (self.bounds.size.height - boxH) / 2, boxW, boxH)];
-    box.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
-    box.backgroundColor = [UIColor colorWithWhite:0.10 alpha:0.96];
-    box.layer.cornerRadius = 14;
-    [shade addSubview:box];
-
-    UILabel* title = [[UILabel alloc] initWithFrame:CGRectMake(16, 10, boxW - 140, 34)];
-    title.text = type == MLX_TYPE_PAD ? @"选一个手柄按键" : @"选一个键盘 / 鼠标按键";
-    title.textColor = [UIColor whiteColor];
-    title.font = [UIFont boldSystemFontOfSize:17];
-    [box addSubview:title];
-
-    __weak UIView* weakShade = shade;
-    MLXButton* cancel = [MLXButton buttonTitled:@"取消" tapped:^{
-        [weakShade removeFromSuperview];
-    }];
-    cancel.frame = CGRectMake(boxW - 106, 10, 90, 34);
-    [box addSubview:cancel];
-
-    UIScrollView* scroll = [[UIScrollView alloc] initWithFrame:CGRectMake(12, 54, boxW - 24, boxH - 66)];
-    [box addSubview:scroll];
-    CGFloat cell = 74, gap = 8;
-    NSInteger perRow = MAX(1, (NSInteger)((scroll.bounds.size.width + gap) / (cell + gap)));
-    __weak MLXCustomKeysView* weakSelf = self;
-    for (NSUInteger i = 0; i < items.count; i++) {
-        NSArray* item = items[i];
-        NSString* name = item[0];
-        NSInteger code = [item[1] integerValue];
-        MLXButton* button = [MLXButton buttonTitled:name tapped:^{
-            [weakSelf addKeyType:type code:code title:name];
-            [weakShade removeFromSuperview];
-        }];
-        button.frame = CGRectMake((i % perRow) * (cell + gap), (i / perRow) * (48 + gap), cell, 48);
-        [scroll addSubview:button];
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    NSArray* rows = MLXGlassRows();
+    CGFloat pad = 6, gap = 5;
+    CGFloat rowH = (self.bounds.size.height - pad * 2 - gap * (rows.count - 1)) / rows.count;
+    NSUInteger index = 0;
+    for (NSUInteger r = 0; r < rows.count; r++) {
+        NSArray* row = rows[r];
+        CGFloat units = 0;
+        for (NSArray* item in row) {
+            units += [item[2] doubleValue];
+        }
+        CGFloat unitW = (self.bounds.size.width - pad * 2 - gap * (row.count - 1)) / units;
+        CGFloat x = pad;
+        for (NSArray* item in row) {
+            CGFloat w = unitW * [item[2] doubleValue];
+            UILabel* key = _keys[index++];
+            key.frame = CGRectMake(x, pad + r * (rowH + gap), w, rowH);
+            key.font = [UIFont systemFontOfSize:MIN(20, rowH * 0.42)];
+            x += w + gap;
+        }
     }
-    NSInteger rows = (items.count + perRow - 1) / perRow;
-    scroll.contentSize = CGSizeMake(scroll.bounds.size.width, rows * (48 + gap));
-    [self addSubview:shade];
+}
+
+- (UILabel*)keyAt:(CGPoint)p {
+    for (UILabel* key in _keys) {
+        if (CGRectContainsPoint(CGRectInset(key.frame, -2, -2), p)) {
+            return key;
+        }
+    }
+    return nil;
+}
+
+- (BOOL)isModifier:(NSInteger)vk {
+    return MLXModifierFor(vk) != 0;
+}
+
+- (char)latchedModifiers {
+    char m = 0;
+    for (NSNumber* vk in _latched) {
+        m |= MLXModifierFor([vk integerValue]);
+    }
+    return m;
+}
+
+- (void)light:(UILabel*)key on:(BOOL)on {
+    key.backgroundColor = on ? [UIColor colorWithRed:0.20 green:0.62 blue:1.00 alpha:0.55] : [UIColor colorWithWhite:1.0 alpha:0.10];
+}
+
+- (void)unlatchAll {
+    for (NSNumber* vk in _latched) {
+        MLXSendKey([vk integerValue], NO, 0);
+    }
+    [_latched removeAllObjects];
+    for (UILabel* key in _keys) {
+        if ([self isModifier:key.tag]) {
+            [self light:key on:NO];
+        }
+    }
+}
+
+- (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    for (UITouch* touch in touches) {
+        UILabel* key = [self keyAt:[touch locationInView:self]];
+        if (key == nil) {
+            continue;
+        }
+        NSInteger vk = key.tag;
+        if (vk == 0) {
+            [self releaseAll];
+            if (self.closed != nil) {
+                self.closed();
+            }
+            return;
+        }
+        if ([self isModifier:vk]) {
+            // Latch on, or off again with a second tap
+            if ([_latched containsObject:@(vk)]) {
+                [_latched removeObject:@(vk)];
+                MLXSendKey(vk, NO, [self latchedModifiers]);
+                [self light:key on:NO];
+            }
+            else {
+                [_latched addObject:@(vk)];
+                MLXSendKey(vk, YES, [self latchedModifiers]);
+                [self light:key on:YES];
+            }
+            continue;
+        }
+        [_fingers setObject:key forKey:touch];
+        [self light:key on:YES];
+        MLXSendKey(vk, YES, [self latchedModifiers]);
+    }
+}
+
+- (void)fingersUp:(NSSet<UITouch*>*)touches {
+    for (UITouch* touch in touches) {
+        UILabel* key = [_fingers objectForKey:touch];
+        if (key == nil) {
+            continue;
+        }
+        [_fingers removeObjectForKey:touch];
+        MLXSendKey(key.tag, NO, [self latchedModifiers]);
+        [self light:key on:NO];
+        // A latched modifier lasts for one key
+        if (_fingers.count == 0 && _latched.count > 0) {
+            [self unlatchAll];
+        }
+    }
+}
+
+- (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    [self fingersUp:touches];
+}
+
+- (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    [self fingersUp:touches];
+}
+
+- (void)releaseAll {
+    for (UITouch* touch in [[_fingers keyEnumerator] allObjects]) {
+        UILabel* key = [_fingers objectForKey:touch];
+        MLXSendKey(key.tag, NO, 0);
+        [self light:key on:NO];
+    }
+    [_fingers removeAllObjects];
+    [self unlatchAll];
 }
 
 @end
 
-#pragma mark - Right-edge strip and shortcut panel
+#pragma mark - Row above the system keyboard (editable)
 
-@interface MLXEdgePanel : UIView
+static NSString* const MLXKeyRowStore = @"mlKeyRow";
+
+static NSArray<NSArray*>* MLXKeyRowItems(void) {
+    NSArray* saved = [[NSUserDefaults standardUserDefaults] arrayForKey:MLXKeyRowStore];
+    NSArray* all = MLXKeyboardKeyList();
+    NSMutableArray* items = [[NSMutableArray alloc] init];
+    NSArray* codes = saved.count > 0 ? saved : @[@0x5B, @0x1B, @0x09, @0xA0, @0xA2, @0xA4, @0x2E, @0x26, @0x28, @0x25, @0x27];
+    for (NSNumber* code in codes) {
+        for (NSArray* item in all) {
+            if ([item[1] isEqual:code]) {
+                [items addObject:item];
+                break;
+            }
+        }
+    }
+    return items;
+}
+
+@interface MLXKeyRow : UIView
+@property (nonatomic, copy) void (^closeKeyboard)(void);
+@property (nonatomic, copy) void (^editRow)(void);
+- (void)rebuild;
+- (void)releaseAll;
+@end
+
+@implementation MLXKeyRow {
+    UIScrollView* _scroll;
+    NSMutableSet<NSNumber*>* _held;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor colorWithRed:0.07 green:0.08 blue:0.11 alpha:0.96];
+        self.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        _held = [[NSMutableSet alloc] init];
+        _scroll = [[UIScrollView alloc] init];
+        _scroll.showsHorizontalScrollIndicator = NO;
+        [self addSubview:_scroll];
+        [self rebuild];
+    }
+    return self;
+}
+
+- (void)rebuild {
+    for (UIView* view in [_scroll.subviews copy]) {
+        [view removeFromSuperview];
+    }
+    __weak MLXKeyRow* weakSelf = self;
+    NSMutableArray* buttons = [[NSMutableArray alloc] init];
+    MLXButton* done = [MLXButton buttonTitled:@"收起" tapped:^{
+        [weakSelf releaseAll];
+        if (weakSelf.closeKeyboard != nil) {
+            weakSelf.closeKeyboard();
+        }
+    }];
+    done.backgroundColor = MLXAccent();
+    [buttons addObject:done];
+    for (NSArray* item in MLXKeyRowItems()) {
+        NSInteger vk = [item[1] integerValue];
+        MLXButton* button = [MLXButton buttonTitled:item[0] tapped:nil];
+        __weak MLXButton* weakButton = button;
+        button.tapped = ^{
+            [weakSelf keyTapped:vk button:weakButton];
+        };
+        [buttons addObject:button];
+    }
+    MLXButton* edit = [MLXButton buttonTitled:@"✎ 编辑" tapped:^{
+        [weakSelf releaseAll];
+        if (weakSelf.editRow != nil) {
+            weakSelf.editRow();
+        }
+    }];
+    [buttons addObject:edit];
+
+    CGFloat x = 6;
+    for (MLXButton* button in buttons) {
+        CGFloat w = MAX(48, [button.titleLabel.text sizeWithAttributes:@{NSFontAttributeName: button.titleLabel.font}].width + 22);
+        button.frame = CGRectMake(x, 5, w, 34);
+        button.layer.cornerRadius = 8;
+        [_scroll addSubview:button];
+        x += w + 6;
+    }
+    _scroll.contentSize = CGSizeMake(x, 44);
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    _scroll.frame = self.bounds;
+}
+
+// Modifiers stay down until tapped again (to build shortcuts), others are a tap
+- (void)keyTapped:(NSInteger)vk button:(MLXButton*)button {
+    if (MLXModifierFor(vk) != 0) {
+        if ([_held containsObject:@(vk)]) {
+            [_held removeObject:@(vk)];
+            MLXSendKey(vk, NO, 0);
+            button.chosen = NO;
+        }
+        else {
+            [_held addObject:@(vk)];
+            MLXSendKey(vk, YES, MLXModifierFor(vk));
+            button.chosen = YES;
+        }
+        return;
+    }
+    MLXSendCombo(@[@(vk)]);
+}
+
+- (void)releaseAll {
+    for (NSNumber* vk in _held) {
+        MLXSendKey([vk integerValue], NO, 0);
+    }
+    [_held removeAllObjects];
+    for (UIView* view in _scroll.subviews) {
+        if ([view isKindOfClass:[MLXButton class]] && ((MLXButton*)view).chosen) {
+            ((MLXButton*)view).chosen = NO;
+        }
+    }
+}
+
+@end
+
+#pragma mark - Edge handle and side bar
+
+@interface MLXSideBar : UIView
 // Supplied by StreamView
 @property (nonatomic, copy) void (^toggleKeyboard)(void);
+@property (nonatomic, copy) void (^glassKeyboard)(void);
+@property (nonatomic, copy) void (^endStream)(void);
+@property (nonatomic, copy) void (^reconnect)(int width, int height, int fps, int kbps);
+@property (nonatomic, copy) NSString* (^streamInfo)(void);
+@property (nonatomic, copy) CGSize (^currentSize)(void);
+@property (nonatomic, copy) int (^currentFps)(void);
+@property (nonatomic, copy) int (^currentKbps)(void);
 @property (nonatomic, weak) MLXCustomKeysView* customKeys;
 @property (nonatomic, copy) void (^customKeysSwitched)(BOOL on);
 - (void)close;
+- (void)stop;
 @end
 
-@implementation MLXEdgePanel {
-    UIView* _strip;
-    UIView* _grip;
-    UIView* _shade;
+static NSString* const MLXHandleSideStore = @"mlHandleSide"; // 0 right, 1 left
+static NSString* const MLXHandleYStore = @"mlHandleY";       // centre, fraction of the height
+
+@implementation MLXSideBar {
+    UIView* _handle;        // what is drawn
+    UIView* _handleBar;
+    BOOL _left;
+    CGFloat _handleY;
+
     UIView* _panel;
     UIScrollView* _scroll;
+    UILabel* _latency;
+    UILabel* _info;
     BOOL _open;
-    CGFloat _startX;
-    MLXButton* _customToggle;
+    NSTimer* _timer;
+
+    // handle finger
+    CGPoint _start;
+    BOOL _moving;
+    BOOL _swiped;
+    NSTimer* _holdTimer;
+
+    // Alt+Tab
+    BOOL _altHeld;
+    MLXButton* _altTab;
+    MLXButton* _endButton;
+    BOOL _endArmed;
+
+    // picture page
+    int _pickW, _pickH, _pickFps, _pickKbps, _pickFollow;
+    BOOL _pickPS;
 }
 
-static const CGFloat MLXStripWidth = 22;
-static const CGFloat MLXPanelWidth = 300;
+static const CGFloat MLXHandleTouchW = 34;
+static const CGFloat MLXHandleTouchH = 96;
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
         self.backgroundColor = [UIColor clearColor];
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        self.layer.zPosition = 1200;
         self.multipleTouchEnabled = NO;
 
-        _strip = [[UIView alloc] init];
-        _strip.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
-        _strip.userInteractionEnabled = NO;
-        [self addSubview:_strip];
-        _grip = [[UIView alloc] init];
-        _grip.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.35];
-        _grip.layer.cornerRadius = 2.5;
-        _grip.userInteractionEnabled = NO;
-        [self addSubview:_grip];
+        NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+        _left = [d integerForKey:MLXHandleSideStore] == 1;
+        _handleY = [d objectForKey:MLXHandleYStore] != nil ? [d doubleForKey:MLXHandleYStore] : 0.5;
 
-        _shade = [[UIView alloc] init];
-        _shade.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.25];
-        _shade.alpha = 0;
-        _shade.userInteractionEnabled = NO;
-        [self addSubview:_shade];
+        _handle = [[UIView alloc] init];
+        _handle.userInteractionEnabled = NO;
+        [self addSubview:_handle];
+        _handleBar = [[UIView alloc] init];
+        _handleBar.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.55];
+        _handleBar.layer.cornerRadius = 3;
+        _handleBar.layer.shadowColor = [UIColor blackColor].CGColor;
+        _handleBar.layer.shadowOpacity = 0.6;
+        _handleBar.layer.shadowRadius = 2;
+        _handleBar.layer.shadowOffset = CGSizeZero;
+        [_handle addSubview:_handleBar];
 
         _panel = [[UIView alloc] init];
-        _panel.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.88];
-        _panel.layer.cornerRadius = 16;
+        _panel.backgroundColor = [UIColor colorWithRed:0.06 green:0.07 blue:0.10 alpha:0.93];
+        _panel.layer.cornerRadius = 20;
+        _panel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.08].CGColor;
+        _panel.layer.borderWidth = 1;
+        _panel.hidden = YES;
         [self addSubview:_panel];
         _scroll = [[UIScrollView alloc] init];
+        _scroll.alwaysBounceVertical = YES;
         [_panel addSubview:_scroll];
-        [self buildButtons];
     }
     return self;
 }
 
-- (void)buildButtons {
-    __weak MLXEdgePanel* weakSelf = self;
-    NSMutableArray<MLXButton*>* buttons = [[NSMutableArray alloc] init];
-    void (^add)(NSString*, void (^)(void)) = ^(NSString* title, void (^action)(void)) {
-        [buttons addObject:[MLXButton buttonTitled:title tapped:action]];
-    };
-    void (^combo)(NSString*, NSArray<NSNumber*>*) = ^(NSString* title, NSArray<NSNumber*>* keys) {
-        add(title, ^{ MLXSendCombo(keys); });
-    };
+#pragma mark Layout
 
-    add(@"⌨ 键盘", ^{
-        [weakSelf close];
-        if (weakSelf.toggleKeyboard != nil) {
-            weakSelf.toggleKeyboard();
-        }
-    });
-    combo(@"⊞ Win", @[@0x5B]);
-    combo(@"Esc", @[@0x1B]);
-    combo(@"Tab", @[@0x09]);
-    combo(@"Enter", @[@0x0D]);
-    combo(@"Delete", @[@0x2E]);
-    combo(@"Alt+Tab 切换", @[@0xA4, @0x09]);
-    combo(@"Alt+F4 关闭", @[@0xA4, @0x73]);
-    combo(@"复制 Ctrl+C", @[@0xA2, @0x43]);
-    combo(@"粘贴 Ctrl+V", @[@0xA2, @0x56]);
-    combo(@"剪切 Ctrl+X", @[@0xA2, @0x58]);
-    combo(@"全选 Ctrl+A", @[@0xA2, @0x41]);
-    combo(@"撤销 Ctrl+Z", @[@0xA2, @0x5A]);
-    combo(@"任务管理器", @[@0xA2, @0xA0, @0x1B]);
-    combo(@"显示桌面", @[@0x5B, @0x44]);
-    combo(@"截图 Win+Shift+S", @[@0x5B, @0xA0, @0x53]);
-    combo(@"全屏 Alt+Enter", @[@0xA4, @0x0D]);
-    combo(@"F11", @[@0x7A]);
-
-    _customToggle = [MLXButton buttonTitled:@"" tapped:^{
-        [weakSelf toggleCustomKeys];
-    }];
-    [buttons addObject:_customToggle];
-    add(@"编辑自定义按键", ^{
-        [weakSelf close];
-        [weakSelf editCustomKeys];
-    });
-    [self refreshCustomToggle];
-
-    CGFloat x0 = 14, y = 14, gap = 10;
-    CGFloat w = (MLXPanelWidth - x0 * 2 - gap) / 2;
-    for (NSUInteger i = 0; i < buttons.count; i++) {
-        MLXButton* button = buttons[i];
-        button.frame = CGRectMake(x0 + (i % 2) * (w + gap), y + (i / 2) * (46 + gap), w, 46);
-        [_scroll addSubview:button];
-    }
-    CGFloat bottom = y + ((buttons.count + 1) / 2) * (46 + gap);
-
-    UILabel* note = [[UILabel alloc] initWithFrame:CGRectMake(x0, bottom, MLXPanelWidth - x0 * 2, 54)];
-    note.numberOfLines = 0;
-    note.font = [UIFont systemFontOfSize:12];
-    note.textColor = [UIColor colorWithWhite:1.0 alpha:0.55];
-    note.text = @"Ctrl+Alt+Del 是 Windows 的安全键，任何远程软件都发不过去；要结束程序请用「任务管理器」。";
-    [_scroll addSubview:note];
-    _scroll.contentSize = CGSizeMake(MLXPanelWidth, CGRectGetMaxY(note.frame) + 12);
+- (CGFloat)panelWidth {
+    return MIN(310, self.bounds.size.width - 70);
 }
 
-- (void)refreshCustomToggle {
-    BOOL on = MLCustomKeysOn();
-    [_customToggle setTitle:on ? @"自定义按键：开" : @"自定义按键：关" forState:UIControlStateNormal];
-    _customToggle.backgroundColor = on ? [UIColor colorWithRed:0.15 green:0.55 blue:0.30 alpha:0.9]
-                                       : [UIColor colorWithWhite:1.0 alpha:0.14];
+- (CGRect)handleRect {
+    CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
+    CGFloat cy = MAX(MLXHandleTouchH / 2, MIN(h - MLXHandleTouchH / 2, _handleY * h));
+    CGFloat x = _left ? 0 : w - MLXHandleTouchW;
+    return CGRectMake(x, cy - MLXHandleTouchH / 2, MLXHandleTouchW, MLXHandleTouchH);
 }
 
-- (void)toggleCustomKeys {
-    BOOL on = !MLCustomKeysOn();
-    [[NSUserDefaults standardUserDefaults] setBool:on forKey:ML_CUSTOM_KEYS_KEY];
-    [self refreshCustomToggle];
-    if (self.customKeysSwitched != nil) {
-        self.customKeysSwitched(on);
+- (CGRect)panelRectOpen:(BOOL)open {
+    CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
+    CGFloat pw = [self panelWidth];
+    CGFloat ph = MIN(h - 24, 700);
+    CGFloat y = (h - ph) / 2;
+    if (_left) {
+        return CGRectMake(open ? 12 : -pw - 20, y, pw, ph);
     }
-}
-
-- (void)editCustomKeys {
-    if (!MLCustomKeysOn()) {
-        [self toggleCustomKeys];
-    }
-    self.customKeys.editing = YES;
+    return CGRectMake(open ? w - pw - 12 : w + 20, y, pw, ph);
 }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    CGFloat w = self.bounds.size.width;
-    CGFloat h = self.bounds.size.height;
-    _strip.frame = CGRectMake(w - MLXStripWidth, 0, MLXStripWidth, h);
-    _grip.frame = CGRectMake(w - MLXStripWidth / 2 - 2.5, h / 2 - 30, 5, 60);
-    _shade.frame = self.bounds;
-    CGFloat ph = MIN(h - 40, 620);
-    _panel.frame = CGRectMake(_open ? w - MLXPanelWidth - 12 : w + 10, (h - ph) / 2, MLXPanelWidth, ph);
+    if (!_moving) {
+        _handle.frame = [self handleRect];
+    }
+    // The visible line sits a little inside the edge, away from iOS's own edge swipe
+    CGFloat bx = _left ? 9 : MLXHandleTouchW - 9 - 6;
+    _handleBar.frame = CGRectMake(bx, (MLXHandleTouchH - 64) / 2, 6, 64);
+    _panel.frame = [self panelRectOpen:_open];
     _scroll.frame = _panel.bounds;
+    if (_scroll.subviews.count == 0 || fabs(_scroll.contentSize.width - _panel.bounds.size.width) > 1) {
+        [self showMainPage];
+    }
 }
 
-// Closed: only the strip takes fingers. Open: the panel takes them, and a touch
-// anywhere else closes it without reaching the game.
+// Closed: only the handle takes fingers, everything else goes to the game.
+// Open: the bar takes them, and a touch anywhere else just closes it.
 - (UIView*)hitTest:(CGPoint)point withEvent:(UIEvent*)event {
     if (self.hidden) {
         return nil;
@@ -891,51 +1258,468 @@ static const CGFloat MLXPanelWidth = 300;
         UIView* hit = [super hitTest:point withEvent:event];
         return (hit != nil && [hit isDescendantOfView:_panel]) ? hit : self;
     }
-    return point.x >= self.bounds.size.width - MLXStripWidth ? self : nil;
+    return CGRectContainsPoint(_handle.frame, point) ? self : nil;
 }
 
+#pragma mark Pages
+
+- (void)clearPage {
+    for (UIView* view in [_scroll.subviews copy]) {
+        [view removeFromSuperview];
+    }
+    _altTab = nil;
+    _endButton = nil;
+    _endArmed = NO;
+}
+
+- (UILabel*)addLabel:(NSString*)text y:(CGFloat)y size:(CGFloat)size bold:(BOOL)bold alpha:(CGFloat)alpha {
+    UILabel* label = [[UILabel alloc] initWithFrame:CGRectMake(18, y, _panel.bounds.size.width - 36, size + 8)];
+    label.text = text;
+    label.textColor = [UIColor colorWithWhite:1.0 alpha:alpha];
+    label.font = bold ? [UIFont boldSystemFontOfSize:size] : [UIFont systemFontOfSize:size];
+    label.adjustsFontSizeToFitWidth = YES;
+    label.minimumScaleFactor = 0.6;
+    [_scroll addSubview:label];
+    return label;
+}
+
+// Tiles in a grid of three; returns the y below them
+- (CGFloat)addTiles:(NSArray<MLXButton*>*)tiles y:(CGFloat)y height:(CGFloat)tileH {
+    CGFloat x0 = 14, gap = 10;
+    CGFloat w = (_panel.bounds.size.width - x0 * 2 - gap * 2) / 3;
+    for (NSUInteger i = 0; i < tiles.count; i++) {
+        tiles[i].frame = CGRectMake(x0 + (i % 3) * (w + gap), y + (i / 3) * (tileH + gap), w, tileH);
+        [_scroll addSubview:tiles[i]];
+    }
+    return y + ((tiles.count + 2) / 3) * (tileH + gap);
+}
+
+- (void)showMainPage {
+    [self clearPage];
+    __weak MLXSideBar* weakSelf = self;
+    CGFloat pw = _panel.bounds.size.width;
+
+    // Status
+    [self addLabel:@"ML Touch" y:16 size:20 bold:YES alpha:1.0];
+    _latency = [[UILabel alloc] initWithFrame:CGRectMake(pw - 128, 18, 110, 26)];
+    _latency.textAlignment = NSTextAlignmentCenter;
+    _latency.font = [UIFont boldSystemFontOfSize:13];
+    _latency.textColor = [UIColor whiteColor];
+    _latency.layer.cornerRadius = 13;
+    _latency.clipsToBounds = YES;
+    [_scroll addSubview:_latency];
+    _info = [self addLabel:@"" y:46 size:12 bold:NO alpha:0.6];
+    [self refreshStatus];
+
+    CGFloat y = 82;
+    MLXButton* keyboard = [MLXButton buttonTitled:@"⌨\n键盘" tapped:^{
+        [weakSelf close];
+        if (weakSelf.toggleKeyboard != nil) {
+            weakSelf.toggleKeyboard();
+        }
+    }];
+    keyboard.longPressed = ^{
+        [weakSelf close];
+        if (weakSelf.glassKeyboard != nil) {
+            weakSelf.glassKeyboard();
+        }
+    };
+    MLXButton* win = [MLXButton buttonTitled:@"⊞\nWin" tapped:^{ MLXSendCombo(@[@0x5B]); }];
+    _altTab = [MLXButton buttonTitled:@"⇄\nAlt+Tab" tapped:^{ [weakSelf altTabTapped]; }];
+    if (_altHeld) {
+        _altTab.chosen = YES;
+    }
+    MLXButton* more = [MLXButton buttonTitled:@"⚡\n快捷键" tapped:^{ [weakSelf showShortcutPage]; }];
+    MLXButton* picture = [MLXButton buttonTitled:@"▣\n画质" tapped:^{ [weakSelf showPicturePage]; }];
+    MLXButton* custom = [MLXButton buttonTitled:@"✚\n自定义按键" tapped:nil];
+    __weak MLXButton* weakCustom = custom;
+    custom.tapped = ^{ [weakSelf toggleCustomKeys:weakCustom]; };
+    custom.longPressed = ^{ [weakSelf editCustomKeys]; };
+    custom.chosen = MLCustomKeysOn();
+    y = [self addTiles:@[keyboard, win, _altTab, more, picture, custom] y:y height:72];
+
+    [self addLabel:@"键盘：长按 = 透明键盘 · 自定义按键：长按 = 编辑" y:y size:11 bold:NO alpha:0.45];
+    y += 26;
+    [self addLabel:@"Alt+Tab：连点切换窗口，停手 1 秒后松开" y:y size:11 bold:NO alpha:0.45];
+    y += 34;
+
+    _endButton = [MLXButton buttonTitled:@"结束串流" tapped:^{ [weakSelf endTapped]; }];
+    _endButton.backgroundColor = [UIColor colorWithRed:0.75 green:0.18 blue:0.16 alpha:0.9];
+    _endButton.frame = CGRectMake(14, y, pw - 28, 48);
+    [_scroll addSubview:_endButton];
+    y += 64;
+
+    _scroll.contentSize = CGSizeMake(pw, y);
+}
+
+- (void)addBackButton {
+    __weak MLXSideBar* weakSelf = self;
+    MLXButton* back = [MLXButton buttonTitled:@"‹ 返回" tapped:^{ [weakSelf showMainPage]; }];
+    back.frame = CGRectMake(14, 14, 90, 36);
+    back.layer.cornerRadius = 10;
+    [_scroll addSubview:back];
+}
+
+- (void)showShortcutPage {
+    [self clearPage];
+    [self addBackButton];
+    [self addLabel:@"快捷键" y:60 size:18 bold:YES alpha:1.0];
+    NSArray* items = @[
+        @[@"Esc", @[@0x1B]], @[@"Tab", @[@0x09]], @[@"Enter", @[@0x0D]],
+        @[@"Delete", @[@0x2E]], @[@"Alt+F4\n关闭", @[@0xA4, @0x73]], @[@"Alt+Enter\n全屏", @[@0xA4, @0x0D]],
+        @[@"复制\nCtrl+C", @[@0xA2, @0x43]], @[@"粘贴\nCtrl+V", @[@0xA2, @0x56]], @[@"剪切\nCtrl+X", @[@0xA2, @0x58]],
+        @[@"全选\nCtrl+A", @[@0xA2, @0x41]], @[@"撤销\nCtrl+Z", @[@0xA2, @0x5A]], @[@"任务\n管理器", @[@0xA2, @0xA0, @0x1B]],
+        @[@"显示\n桌面", @[@0x5B, @0x44]], @[@"截图", @[@0x5B, @0xA0, @0x53]], @[@"F11", @[@0x7A]],
+    ];
+    NSMutableArray* tiles = [[NSMutableArray alloc] init];
+    for (NSArray* item in items) {
+        NSArray* keys = item[1];
+        [tiles addObject:[MLXButton buttonTitled:item[0] tapped:^{ MLXSendCombo(keys); }]];
+    }
+    CGFloat y = [self addTiles:tiles y:94 height:58];
+    UILabel* note = [self addLabel:@"" y:y size:11 bold:NO alpha:0.45];
+    note.numberOfLines = 0;
+    note.text = @"Ctrl+Alt+Del 是 Windows 的安全键，任何远程软件都发不过去；要结束程序请用「任务管理器」。";
+    note.frame = CGRectMake(18, y, _panel.bounds.size.width - 36, 44);
+    _scroll.contentSize = CGSizeMake(_panel.bounds.size.width, y + 60);
+    [_scroll setContentOffset:CGPointZero animated:NO];
+}
+
+#pragma mark Picture page
+
+- (void)showPicturePage {
+    CGSize size = self.currentSize != nil ? self.currentSize() : CGSizeMake(1920, 1080);
+    _pickW = (int)size.width;
+    _pickH = (int)size.height;
+    _pickFps = self.currentFps != nil ? self.currentFps() : 60;
+    _pickKbps = self.currentKbps != nil ? self.currentKbps() : 20000;
+    _pickFollow = (int)MLResFollow();
+    _pickPS = MLPadTypePS();
+    [self buildPicturePage];
+}
+
+- (void)buildPicturePage {
+    [self clearPage];
+    [self addBackButton];
+    __weak MLXSideBar* weakSelf = self;
+    CGFloat pw = _panel.bounds.size.width;
+    [self addLabel:@"画质（改完点「应用」，几秒内重新连上）" y:60 size:15 bold:YES alpha:1.0];
+
+    CGSize device = MLDeviceStreamSize();
+    NSArray* resolutions = @[
+        @[[NSString stringWithFormat:@"跟随本机\n%d×%d", (int)device.width, (int)device.height], @(device.width), @(device.height), @1],
+        @[@"跟随电脑\n1920×1080", @1920, @1080, @2],
+        @[@"省电 4:3\n1440×1080", @1440, @1080, @0],
+        @[@"1024×768", @1024, @768, @0],
+        @[@"1280×720", @1280, @720, @0],
+        @[@"2560×1440", @2560, @1440, @0],
+    ];
+    CGFloat y = 96;
+    [self addLabel:@"分辨率" y:y size:13 bold:NO alpha:0.6];
+    y += 24;
+    NSMutableArray* chips = [[NSMutableArray alloc] init];
+    for (NSArray* r in resolutions) {
+        int w = [r[1] intValue], h = [r[2] intValue], follow = [r[3] intValue];
+        MLXButton* chip = [MLXButton buttonTitled:r[0] tapped:^{
+            [weakSelf pickWidth:w height:h follow:follow];
+        }];
+        chip.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+        chip.chosen = (w == _pickW && h == _pickH && (follow == 0 || follow == _pickFollow));
+        [chips addObject:chip];
+    }
+    y = [self addTiles:chips y:y height:50];
+
+    [self addLabel:@"帧率" y:y size:13 bold:NO alpha:0.6];
+    y += 24;
+    NSMutableArray* fpsChips = [[NSMutableArray alloc] init];
+    for (NSNumber* fps in @[@30, @60]) {
+        MLXButton* chip = [MLXButton buttonTitled:[NSString stringWithFormat:@"%@ FPS", fps] tapped:^{
+            [weakSelf pickFps:[fps intValue]];
+        }];
+        chip.chosen = [fps intValue] == _pickFps;
+        [fpsChips addObject:chip];
+    }
+    y = [self addTiles:fpsChips y:y height:40];
+
+    UILabel* rateLabel = [self addLabel:[NSString stringWithFormat:@"码率：%.1f Mbps", _pickKbps / 1000.0] y:y size:13 bold:NO alpha:0.6];
+    y += 26;
+    UISlider* slider = [[UISlider alloc] initWithFrame:CGRectMake(18, y, pw - 36, 30)];
+    slider.minimumValue = 2;
+    slider.maximumValue = 80;
+    slider.value = _pickKbps / 1000.0f;
+    slider.minimumTrackTintColor = MLXAccent();
+    __weak UILabel* weakRate = rateLabel;
+    objc_setAssociatedObject(slider, "mlxRate", weakRate, OBJC_ASSOCIATION_ASSIGN);
+    [slider addTarget:self action:@selector(rateMoved:) forControlEvents:UIControlEventValueChanged];
+    [_scroll addSubview:slider];
+    y += 40;
+    [self addLabel:@"局域网玩音游：60 FPS、20–40 Mbps 比较稳" y:y size:11 bold:NO alpha:0.45];
+    y += 30;
+
+    [self addLabel:@"屏幕手柄 / 自定义手柄键在电脑上是" y:y size:13 bold:NO alpha:0.6];
+    y += 24;
+    MLXButton* xbox = [MLXButton buttonTitled:@"Xbox\nXInput（默认）" tapped:^{ [weakSelf pickPS:NO]; }];
+    MLXButton* ps = [MLXButton buttonTitled:@"PlayStation\nDirectInput" tapped:^{ [weakSelf pickPS:YES]; }];
+    xbox.titleLabel.font = ps.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+    xbox.chosen = !_pickPS;
+    ps.chosen = _pickPS;
+    CGFloat half = (pw - 38) / 2;
+    xbox.frame = CGRectMake(14, y, half, 50);
+    ps.frame = CGRectMake(24 + half, y, half, 50);
+    [_scroll addSubview:xbox];
+    [_scroll addSubview:ps];
+    y += 64;
+
+    MLXButton* apply = [MLXButton buttonTitled:@"应用并重新连接" tapped:^{ [weakSelf applyPicture]; }];
+    apply.backgroundColor = MLXAccent();
+    apply.frame = CGRectMake(14, y, pw - 28, 48);
+    [_scroll addSubview:apply];
+    y += 64;
+    _scroll.contentSize = CGSizeMake(pw, y);
+}
+
+- (void)rateMoved:(UISlider*)slider {
+    _pickKbps = (int)(roundf(slider.value * 2) / 2 * 1000);
+    UILabel* label = objc_getAssociatedObject(slider, "mlxRate");
+    label.text = [NSString stringWithFormat:@"码率：%.1f Mbps", _pickKbps / 1000.0];
+}
+
+- (void)pickWidth:(int)w height:(int)h follow:(int)follow {
+    _pickW = w;
+    _pickH = h;
+    _pickFollow = follow;
+    CGPoint offset = _scroll.contentOffset;
+    [self buildPicturePage];
+    _scroll.contentOffset = offset;
+}
+
+- (void)pickFps:(int)fps {
+    _pickFps = fps;
+    CGPoint offset = _scroll.contentOffset;
+    [self buildPicturePage];
+    _scroll.contentOffset = offset;
+}
+
+- (void)pickPS:(BOOL)ps {
+    _pickPS = ps;
+    CGPoint offset = _scroll.contentOffset;
+    [self buildPicturePage];
+    _scroll.contentOffset = offset;
+}
+
+- (void)applyPicture {
+    NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+    [d setInteger:_pickFollow forKey:ML_RES_FOLLOW_KEY];
+    [d setInteger:_pickPS ? 1 : 0 forKey:ML_PAD_TYPE_KEY];
+    [self close];
+    if (self.reconnect != nil) {
+        self.reconnect(_pickW, _pickH, _pickFps, _pickKbps);
+    }
+}
+
+#pragma mark Buttons
+
+- (void)refreshStatus {
+    uint32_t rtt = 0, variance = 0;
+    if (LiGetEstimatedRttInfo(&rtt, &variance)) {
+        _latency.text = [NSString stringWithFormat:@"延迟 %u ms", rtt];
+        _latency.backgroundColor = rtt < 30 ? [UIColor colorWithRed:0.12 green:0.55 blue:0.28 alpha:0.9]
+                                 : rtt < 70 ? [UIColor colorWithRed:0.75 green:0.55 blue:0.10 alpha:0.9]
+                                            : [UIColor colorWithRed:0.75 green:0.18 blue:0.16 alpha:0.9];
+    }
+    else {
+        _latency.text = @"延迟 --";
+        _latency.backgroundColor = MLXTileColor();
+    }
+    _info.text = self.streamInfo != nil ? self.streamInfo() : @"";
+}
+
+- (void)altTabTapped {
+    // First tap holds Alt and presses Tab; more taps move through the windows;
+    // one second without a tap lets go of Alt and the picked window opens.
+    if (!_altHeld) {
+        _altHeld = YES;
+        MLXSendKey(0xA4, YES, MODIFIER_ALT);
+        _altTab.chosen = YES;
+    }
+    MLXSendKey(0x09, YES, MODIFIER_ALT);
+    MLXSendKey(0x09, NO, MODIFIER_ALT);
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(altTabRelease) object:nil];
+    [self performSelector:@selector(altTabRelease) withObject:nil afterDelay:1.0];
+}
+
+- (void)altTabRelease {
+    if (_altHeld) {
+        _altHeld = NO;
+        MLXSendKey(0xA4, NO, 0);
+        _altTab.chosen = NO;
+    }
+}
+
+- (void)endTapped {
+    // Two taps, so a stray finger can't end the stream
+    if (!_endArmed) {
+        _endArmed = YES;
+        [_endButton setTitle:@"再点一次结束串流" forState:UIControlStateNormal];
+        [self performSelector:@selector(disarmEnd) withObject:nil afterDelay:3.0];
+        return;
+    }
+    [self close];
+    if (self.endStream != nil) {
+        self.endStream();
+    }
+}
+
+- (void)disarmEnd {
+    _endArmed = NO;
+    [_endButton setTitle:@"结束串流" forState:UIControlStateNormal];
+}
+
+- (void)toggleCustomKeys:(MLXButton*)tile {
+    BOOL on = !MLCustomKeysOn();
+    [[NSUserDefaults standardUserDefaults] setBool:on forKey:ML_CUSTOM_KEYS_KEY];
+    tile.chosen = on;
+    if (self.customKeysSwitched != nil) {
+        self.customKeysSwitched(on);
+    }
+}
+
+- (void)editCustomKeys {
+    if (!MLCustomKeysOn()) {
+        [[NSUserDefaults standardUserDefaults] setBool:YES forKey:ML_CUSTOM_KEYS_KEY];
+        if (self.customKeysSwitched != nil) {
+            self.customKeysSwitched(YES);
+        }
+    }
+    [self close];
+    self.customKeys.editing = YES;
+}
+
+#pragma mark Open / close
+
 - (void)setOpen:(BOOL)open {
+    if (open == _open) {
+        return;
+    }
     _open = open;
-    [UIView animateWithDuration:0.22 animations:^{
-        self->_shade.alpha = open ? 1 : 0;
-        self->_strip.alpha = open ? 0 : 1;
-        self->_grip.alpha = open ? 0 : 1;
-        [self setNeedsLayout];
-        [self layoutIfNeeded];
+    if (open) {
+        [self showMainPage];
+        [self refreshStatus];
+        [_timer invalidate];
+        _timer = [NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(refreshStatus) userInfo:nil repeats:YES];
+        _panel.frame = [self panelRectOpen:NO];
+        _panel.hidden = NO;
+    }
+    else {
+        [_timer invalidate];
+        _timer = nil;
+    }
+    // Only the panel moves (no fading over the video), which keeps the
+    // picture from flickering on older iPads
+    [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
+        self->_panel.frame = [self panelRectOpen:open];
+        self->_handle.alpha = open ? 0 : 1;
+    } completion:^(BOOL finished) {
+        if (!self->_open) {
+            self->_panel.hidden = YES;
+        }
     }];
 }
 
 - (void)close {
-    if (_open) {
-        [self setOpen:NO];
+    [self setOpen:NO];
+}
+
+- (void)stop {
+    [_timer invalidate];
+    _timer = nil;
+    [_holdTimer invalidate];
+    _holdTimer = nil;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self];
+    [self altTabRelease];
+}
+
+#pragma mark Handle fingers
+
+- (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    _start = [[touches anyObject] locationInView:self];
+    _swiped = NO;
+    _moving = NO;
+    if (!_open) {
+        [_holdTimer invalidate];
+        _holdTimer = [NSTimer scheduledTimerWithTimeInterval:0.45 target:self selector:@selector(startMoving) userInfo:nil repeats:NO];
     }
 }
 
-- (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    _startX = [[touches anyObject] locationInView:self].x;
+- (void)startMoving {
+    _holdTimer = nil;
+    _moving = YES;
+    // Show that the handle is picked up
+    [UIView animateWithDuration:0.15 animations:^{
+        self->_handleBar.backgroundColor = MLXAccent();
+        self->_handle.transform = CGAffineTransformMakeScale(1.25, 1.25);
+    }];
 }
 
 - (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    CGFloat x = [[touches anyObject] locationInView:self].x;
-    if (!_open && _startX - x > 24) {
-        [self setOpen:YES];
-        _startX = -10000;  // one open per swipe
+    CGPoint p = [[touches anyObject] locationInView:self];
+    CGFloat dx = p.x - _start.x, dy = p.y - _start.y;
+    if (_moving) {
+        _handle.center = p;
+        return;
     }
-    else if (_open && x - _startX > 40) {
+    if (!_open) {
+        if (hypot(dx, dy) > 10) {
+            [_holdTimer invalidate];
+            _holdTimer = nil;
+        }
+        // Inwards = away from the handle's edge
+        CGFloat inward = _left ? dx : -dx;
+        if (!_swiped && inward > 28 && fabs(dy) < inward * 1.2) {
+            _swiped = YES;
+            [self setOpen:YES];
+        }
+    }
+    else {
+        CGFloat outward = _left ? -dx : dx;
+        if (!_swiped && outward > 40) {
+            _swiped = YES;
+            [self setOpen:NO];
+        }
+    }
+}
+
+- (void)fingerDone:(CGPoint)p {
+    [_holdTimer invalidate];
+    _holdTimer = nil;
+    if (_moving) {
+        _moving = NO;
+        _left = p.x < self.bounds.size.width / 2;
+        _handleY = MAX(0.05, MIN(0.95, p.y / MAX(self.bounds.size.height, 1)));
+        NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+        [d setInteger:_left ? 1 : 0 forKey:MLXHandleSideStore];
+        [d setDouble:_handleY forKey:MLXHandleYStore];
+        [UIView animateWithDuration:0.2 animations:^{
+            self->_handleBar.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.55];
+            self->_handle.transform = CGAffineTransformIdentity;
+            self->_handle.frame = [self handleRect];
+            [self setNeedsLayout];
+            [self layoutIfNeeded];
+        }];
+        return;
+    }
+    // Open: a plain tap outside the bar closes it (and reaches nothing else)
+    if (_open && !_swiped && hypot(p.x - _start.x, p.y - _start.y) < 12) {
         [self setOpen:NO];
-        _startX = 10000;
     }
 }
 
 - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    CGFloat x = [[touches anyObject] locationInView:self].x;
-    if (fabs(x - _startX) < 10) {
-        // A plain tap: on the strip it opens, outside the open panel it closes
-        [self setOpen:!_open];
-    }
+    [self fingerDone:[[touches anyObject] locationInView:self]];
 }
 
 - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    [self fingerDone:[[touches anyObject] locationInView:self]];
 }
 
 @end

@@ -57,9 +57,12 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     MLKeyOverlay* keyOverlay;
 
 #if !TARGET_OS_TV
-    // Touch mod: right-edge shortcut panel and own on-screen keys (every mode)
-    MLXEdgePanel* edgePanel;
+    // Touch mod: side bar, own on-screen keys, keyboards (every mode)
+    MLXSideBar* sideBar;
     MLXCustomKeysView* customKeys;
+    MLXGlassKeyboard* glassKeyboard;
+    MLXKeyRow* keyRow;
+    CGRect mlSystemKeyboardFrame;
 #endif
 
     id<UserInteractionDelegate> interactionDelegate;
@@ -178,8 +181,9 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 }
 
 #if !TARGET_OS_TV
-// Touch mod: views that sit above the stream in every control mode. Fingers on
-// them never reach the PC; all other fingers go on as before.
+// Touch mod: views that sit above the stream in every control mode. They live
+// in the screen's root view (see mlOverlayHost) and are put there once this
+// view is on screen. Fingers on them never reach the PC.
 - (void)setupStreamExtras {
     __weak StreamView* weakSelf = self;
 
@@ -192,15 +196,40 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
             [strongSelf->keyOverlay releaseAll];
         }
     };
-    [self addSubview:customKeys];
 
     if (MLEdgePanelOn()) {
-        edgePanel = [[MLXEdgePanel alloc] initWithFrame:self.bounds];
-        edgePanel.customKeys = customKeys;
-        edgePanel.toggleKeyboard = ^{
+        sideBar = [[MLXSideBar alloc] initWithFrame:self.bounds];
+        sideBar.customKeys = customKeys;
+        sideBar.toggleKeyboard = ^{
             [weakSelf mlToggleKeyboard];
         };
-        edgePanel.customKeysSwitched = ^(BOOL on) {
+        sideBar.glassKeyboard = ^{
+            [weakSelf mlShowGlassKeyboard:YES];
+        };
+        sideBar.endStream = ^{
+            [weakSelf.mlControl mlEndStream];
+        };
+        sideBar.reconnect = ^(int width, int height, int fps, int kbps) {
+            [weakSelf.mlControl mlRestartWithWidth:width height:height fps:fps bitrateKbps:kbps];
+        };
+        sideBar.streamInfo = ^NSString* {
+            StreamConfiguration* config = [weakSelf.mlControl mlStreamConfig];
+            if (config == nil) {
+                return @"";
+            }
+            return [NSString stringWithFormat:@"%d×%d · %d FPS · %.1f Mbps", config.width, config.height, config.frameRate, config.bitRate / 1000.0];
+        };
+        sideBar.currentSize = ^CGSize {
+            StreamConfiguration* config = [weakSelf.mlControl mlStreamConfig];
+            return CGSizeMake(config.width, config.height);
+        };
+        sideBar.currentFps = ^int {
+            return [weakSelf.mlControl mlStreamConfig].frameRate;
+        };
+        sideBar.currentKbps = ^int {
+            return [weakSelf.mlControl mlStreamConfig].bitRate;
+        };
+        sideBar.customKeysSwitched = ^(BOOL on) {
             StreamView* strongSelf = weakSelf;
             if (strongSelf == nil) {
                 return;
@@ -211,14 +240,35 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
             }
             strongSelf->customKeys.hidden = !on;
         };
-        [self addSubview:edgePanel];
     }
+
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(mlKeyboardWillChange:)
+                                                 name:UIKeyboardWillChangeFrameNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(mlKeyboardWillHide:)
+                                                 name:UIKeyboardWillHideNotification object:nil];
 
     // iOS 12 direct keyboard path (settings switch)
     BOOL fast = MLExtKeyboardOn() && MLFastKeyboardOn() && MLXInstallHardwareKeys();
     MLXSetHardwareKeysLive(fast);
-    Log(LOG_I, @"Touch mod: edge panel %d, custom keys %d, keyboard %d, direct keyboard %d",
+    Log(LOG_I, @"Touch mod: side bar %d, custom keys %d, keyboard %d, direct keyboard %d",
         MLEdgePanelOn(), MLCustomKeysOn(), MLExtKeyboardOn(), fast);
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    UIView* host = [self.mlControl mlOverlayHost];
+    if (self.window == nil || host == nil) {
+        return;
+    }
+    // Above the stream and above whatever the screen added after it
+    for (UIView* view in @[customKeys ?: [NSNull null], sideBar ?: [NSNull null]]) {
+        if (![view isKindOfClass:[UIView class]]) {
+            continue;
+        }
+        view.frame = host.bounds;
+        [host addSubview:view];
+        [host bringSubviewToFront:view];
+    }
 }
 
 - (void)willMoveToWindow:(UIWindow *)newWindow {
@@ -227,8 +277,197 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         // The stream is going away: let go of everything held on the PC
         MLXSetHardwareKeysLive(NO);
         [customKeys releaseAll];
-        MLXSendPadState();
+        [glassKeyboard releaseAll];
+        [keyRow releaseAll];
+        [sideBar stop];
+        mlxPadFlags = 0;
+        mlxPadLT = mlxPadRT = 0;
+        if (mlxPadArrived) {
+            MLXSendPadState();
+        }
+        mlxPadArrived = NO;
+        [customKeys removeFromSuperview];
+        [sideBar removeFromSuperview];
+        [glassKeyboard removeFromSuperview];
+        [[NSNotificationCenter defaultCenter] removeObserver:self name:UIKeyboardWillChangeFrameNotification object:nil];
+        [[NSNotificationCenter defaultCenter] removeObserver:self name:UIKeyboardWillHideNotification object:nil];
     }
+}
+
+// The picture keeps its shape when the screen turns (portrait works too)
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    Class layerClass = NSClassFromString(@"AVSampleBufferDisplayLayer");
+    CGSize video = [self getVideoAreaSize];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (CALayer* layer in self.layer.sublayers) {
+        if (layerClass != Nil && [layer isKindOfClass:layerClass]) {
+            layer.position = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
+            layer.bounds = CGRectMake(0, 0, video.width, video.height);
+        }
+    }
+    [CATransaction commit];
+    [self mlAvoidKeyboardAnimated:NO duration:0 curve:0];
+}
+
+#pragma mark Touch mod: keyboards
+
+// How far the keyboards reach into the screen from the bottom (host points)
+- (CGFloat)mlKeyboardCover {
+    UIView* host = [self.mlControl mlOverlayHost];
+    CGFloat cover = 0;
+    if (!CGRectIsEmpty(mlSystemKeyboardFrame) && host != nil) {
+        CGRect local = [host convertRect:mlSystemKeyboardFrame fromView:nil];
+        cover = MAX(0, CGRectGetMaxY(host.bounds) - CGRectGetMinY(local));
+    }
+    if (glassKeyboard != nil && glassKeyboard.superview != nil && !glassKeyboard.hidden) {
+        cover = MAX(cover, glassKeyboard.frame.size.height);
+    }
+    return cover;
+}
+
+// Lift the picture just enough to clear the keyboard, using only the black
+// space above it (the picture is never pushed off the top).
+- (void)mlAvoidKeyboardAnimated:(BOOL)animated duration:(double)duration curve:(NSInteger)curve {
+    UIView* host = [self.mlControl mlOverlayHost];
+    UIView* moving = (self.superview == host || self.superview == nil) ? self : self.superview;
+    if (host == nil) {
+        return;
+    }
+    CGSize video = [self getVideoAreaSize];
+    CGFloat top = (self.bounds.size.height - video.height) / 2;
+    CGFloat bottom = top + video.height;
+    CGFloat overlap = bottom - (host.bounds.size.height - [self mlKeyboardCover]);
+    CGFloat shift = MAX(0, MIN(overlap, top));
+    CGAffineTransform target = CGAffineTransformMakeTranslation(0, -shift);
+    if (CGAffineTransformEqualToTransform(moving.transform, target)) {
+        return;
+    }
+    if (!animated) {
+        moving.transform = target;
+        return;
+    }
+    [UIView animateWithDuration:duration > 0 ? duration : 0.25
+                          delay:0
+                        options:(UIViewAnimationOptions)(curve << 16) | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{ moving.transform = target; }
+                     completion:nil];
+}
+
+- (void)mlKeyboardWillChange:(NSNotification*)note {
+    mlSystemKeyboardFrame = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    double duration = [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+    NSInteger curve = [note.userInfo[UIKeyboardAnimationCurveUserInfoKey] integerValue];
+    UIView* host = [self.mlControl mlOverlayHost];
+    if (isInputingText && host != nil) {
+        // A Bluetooth keyboard is connected: iOS shows only the key row, not
+        // the keyboard. Put the see-through keyboard up instead.
+        CGRect local = [host convertRect:mlSystemKeyboardFrame fromView:nil];
+        CGFloat visible = CGRectGetMaxY(host.bounds) - CGRectGetMinY(local);
+        if (visible > 0 && visible < 120 && (glassKeyboard == nil || glassKeyboard.superview == nil)) {
+            [self mlShowGlassKeyboard:NO];
+        }
+    }
+    [self mlAvoidKeyboardAnimated:YES duration:duration curve:curve];
+}
+
+- (void)mlKeyboardWillHide:(NSNotification*)note {
+    mlSystemKeyboardFrame = CGRectZero;
+    double duration = [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+    NSInteger curve = [note.userInfo[UIKeyboardAnimationCurveUserInfoKey] integerValue];
+    [self mlAvoidKeyboardAnimated:YES duration:duration curve:curve];
+}
+
+// fromBar = opened on purpose (long press in the side bar)
+- (void)mlShowGlassKeyboard:(BOOL)fromBar {
+    UIView* host = [self.mlControl mlOverlayHost];
+    if (host == nil) {
+        return;
+    }
+    if (glassKeyboard == nil) {
+        glassKeyboard = [[MLXGlassKeyboard alloc] initWithFrame:CGRectZero];
+        __weak StreamView* weakSelf = self;
+        glassKeyboard.closed = ^{
+            [weakSelf mlHideGlassKeyboard];
+        };
+    }
+    if (glassKeyboard.superview != nil) {
+        return;
+    }
+    if (fromBar && isInputingText) {
+        [self mlToggleKeyboard];
+    }
+    CGFloat w = host.bounds.size.width, h = host.bounds.size.height;
+    CGFloat kh = w > h ? h * 0.42 : h * 0.30;
+    // Above the system key row when that is showing
+    CGFloat bottom = h;
+    if (!CGRectIsEmpty(mlSystemKeyboardFrame)) {
+        bottom = MIN(h, CGRectGetMinY([host convertRect:mlSystemKeyboardFrame fromView:nil]));
+    }
+    glassKeyboard.frame = CGRectMake(0, h, w, kh);
+    [host addSubview:glassKeyboard];
+    [host bringSubviewToFront:glassKeyboard];
+    if (sideBar != nil) {
+        [host bringSubviewToFront:sideBar];
+    }
+    [UIView animateWithDuration:0.25 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+        self->glassKeyboard.frame = CGRectMake(0, bottom - kh, w, kh);
+    } completion:nil];
+    [self mlAvoidKeyboardAnimated:YES duration:0.25 curve:UIViewAnimationCurveEaseOut];
+}
+
+- (void)mlHideGlassKeyboard {
+    if (glassKeyboard.superview == nil) {
+        return;
+    }
+    [glassKeyboard releaseAll];
+    UIView* host = glassKeyboard.superview;
+    MLXGlassKeyboard* keyboard = glassKeyboard;
+    [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+        CGRect f = keyboard.frame;
+        f.origin.y = host.bounds.size.height;
+        keyboard.frame = f;
+    } completion:^(BOOL finished) {
+        [keyboard removeFromSuperview];
+        [self mlAvoidKeyboardAnimated:YES duration:0.2 curve:UIViewAnimationCurveEaseOut];
+    }];
+    if (isInputingText) {
+        [self mlToggleKeyboard];
+    }
+}
+
+- (void)mlEditKeyRow {
+    UIView* host = [self.mlControl mlOverlayHost];
+    if (host == nil) {
+        return;
+    }
+    BOOL reopen = isInputingText;
+    if (isInputingText) {
+        [self mlToggleKeyboard];
+    }
+    NSMutableArray<NSNumber*>* codes = [[NSMutableArray alloc] init];
+    for (NSArray* item in MLXKeyRowItems()) {
+        [codes addObject:item[1]];
+    }
+    __weak StreamView* weakSelf = self;
+    MLXShowKeyPicker(host, @"键盘上方这一排放哪些键（点选 / 取消）", MLXKeyboardKeyList(), [NSSet setWithArray:codes], YES,
+        ^(NSString* name, NSInteger code, BOOL on) {
+            if (on && ![codes containsObject:@(code)]) {
+                [codes addObject:@(code)];
+            }
+            else if (!on) {
+                [codes removeObject:@(code)];
+            }
+            [[NSUserDefaults standardUserDefaults] setObject:codes forKey:MLXKeyRowStore];
+        },
+        ^{
+            StreamView* strongSelf = weakSelf;
+            [strongSelf->keyRow rebuild];
+            if (reopen) {
+                [strongSelf mlToggleKeyboard];
+            }
+        });
 }
 #endif
 
@@ -657,21 +896,22 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         keyInputField.delegate = self;
         keyInputField.text = @"0";
 #if !TARGET_OS_TV
-        // Prepare the toolbar above the keyboard for more options
-        UIToolbar *customToolbarView = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, self.bounds.size.width, 44)];
-        
-        UIBarButtonItem *doneBarButton = [self createButtonWithImageNamed:@"DoneIcon.png" backgroundColor:[UIColor clearColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x00 isToggleable:NO];
-        UIBarButtonItem *windowsBarButton = [self createButtonWithImageNamed:@"WindowsIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x5B isToggleable:YES];
-        UIBarButtonItem *tabBarButton = [self createButtonWithImageNamed:@"TabIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x09 isToggleable:NO];
-        UIBarButtonItem *shiftBarButton = [self createButtonWithImageNamed:@"ShiftIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA0 isToggleable:YES];
-        UIBarButtonItem *escapeBarButton = [self createButtonWithImageNamed:@"EscapeIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x1B isToggleable:NO];
-        UIBarButtonItem *controlBarButton = [self createButtonWithImageNamed:@"ControlIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA2 isToggleable:YES];
-        UIBarButtonItem *altBarButton = [self createButtonWithImageNamed:@"AltIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0xA4 isToggleable:YES];
-        UIBarButtonItem *deleteBarButton = [self createButtonWithImageNamed:@"DeleteIcon.png" backgroundColor:[UIColor blackColor] target:self action:@selector(toolbarButtonClicked:) keyCode:0x2E isToggleable:NO];
-        UIBarButtonItem *flexibleSpace = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
-        
-        [customToolbarView setItems:[NSArray arrayWithObjects:doneBarButton, windowsBarButton, escapeBarButton, tabBarButton, shiftBarButton, controlBarButton, altBarButton, deleteBarButton, flexibleSpace, nil]];
-        keyInputField.inputAccessoryView = customToolbarView;
+        // Touch mod: the row above the keyboard is ours and can be edited
+        if (keyRow == nil) {
+            keyRow = [[MLXKeyRow alloc] initWithFrame:CGRectMake(0, 0, self.bounds.size.width, 44)];
+            __weak StreamView* weakSelf = self;
+            keyRow.closeKeyboard = ^{
+                StreamView* strongSelf = weakSelf;
+                if (strongSelf != nil && strongSelf->isInputingText) {
+                    [strongSelf mlToggleKeyboard];
+                }
+                [strongSelf mlHideGlassKeyboard];
+            };
+            keyRow.editRow = ^{
+                [weakSelf mlEditKeyRow];
+            };
+        }
+        keyInputField.inputAccessoryView = keyRow;
 #endif
         [keyInputField becomeFirstResponder];
         [keyInputField addTarget:self action:@selector(onKeyboardPressed:) forControlEvents:UIControlEventEditingChanged];
@@ -1119,6 +1359,13 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 }
 
 - (void)onKeyboardPressed:(UITextField *)textField {
+    // Touch mod: Chinese / Japanese keyboards first show the typed letters as
+    // "marked" text (pinyin waiting for a character to be picked). Every letter
+    // used to be sent, then the chosen characters again, so text came out many
+    // times. Wait until the input method commits, then send the result once.
+    if (textField.markedTextRange != nil) {
+        return;
+    }
     NSString* inputText = textField.text;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
         // If the text became empty, we know the user pressed the backspace key.

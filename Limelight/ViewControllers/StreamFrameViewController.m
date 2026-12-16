@@ -30,6 +30,11 @@
 - (id)initWithRefreshRate:(float)arg1 videoDynamicRange:(int)arg2;
 @end
 
+#if !TARGET_OS_TV
+@interface StreamFrameViewController () <MLStreamControl>
+@end
+#endif
+
 @implementation StreamFrameViewController {
     ControllerSupport *_controllerSupport;
     StreamManager *_streamMan;
@@ -78,6 +83,7 @@
 - (void)viewDidLoad
 {
     [super viewDidLoad];
+    self.view.backgroundColor = [UIColor blackColor];
     
     [self.navigationController setNavigationBarHidden:YES animated:YES];
     
@@ -108,6 +114,9 @@
     _inactivityTimer = nil;
     
     _streamView = [[StreamView alloc] initWithFrame:self.view.frame];
+    // Touch mod: the screen may turn (portrait), and the side bar talks to us
+    _streamView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _streamView.mlControl = self;
     [_streamView setupStreamView:_controllerSupport interactionDelegate:self config:self.streamConfig];
     
 #if TARGET_OS_TV
@@ -129,12 +138,16 @@
     [self.view addGestureRecognizer:_playPauseTapGestureRecognizer];
 
 #else
-    _exitSwipeRecognizer = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(edgeSwiped)];
-    _exitSwipeRecognizer.edges = UIRectEdgeLeft;
-    _exitSwipeRecognizer.delaysTouchesBegan = NO;
-    _exitSwipeRecognizer.delaysTouchesEnded = NO;
-    
-    [self.view addGestureRecognizer:_exitSwipeRecognizer];
+    // Touch mod: with the side bar the stream ends from its button; a swipe
+    // from the left edge ended it by accident far too easily
+    if (!MLEdgePanelOn()) {
+        _exitSwipeRecognizer = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(edgeSwiped)];
+        _exitSwipeRecognizer.edges = UIRectEdgeLeft;
+        _exitSwipeRecognizer.delaysTouchesBegan = NO;
+        _exitSwipeRecognizer.delaysTouchesEnded = NO;
+        
+        [self.view addGestureRecognizer:_exitSwipeRecognizer];
+    }
 #endif
     
     _tipLabel = [[UILabel alloc] init];
@@ -143,7 +156,8 @@
 #if TARGET_OS_TV
     [_tipLabel setText:@"Tip: Tap the Play/Pause button on the Apple TV Remote to disconnect from your PC"];
 #else
-    [_tipLabel setText:@"Tip: Swipe from the left edge to disconnect from your PC"];
+    [_tipLabel setText:MLEdgePanelOn() ? @"提示：从屏幕边上的小把手向内滑，打开侧边栏（结束串流也在里面）"
+                                       : @"Tip: Swipe from the left edge to disconnect from your PC"];
 #endif
     
     [_tipLabel sizeToFit];
@@ -189,6 +203,7 @@
     // Only enable scroll and zoom in absolute touch mode
     if (MLEffectiveAbsoluteTouch(_settings.absoluteTouchMode)) {
         _scrollView =[[UIScrollView alloc] initWithFrame:self.view.frame];
+        _scrollView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 #if !TARGET_OS_TV
         [_scrollView.panGestureRecognizer setMinimumNumberOfTouches:2];
 #endif
@@ -313,7 +328,98 @@
     _statsUpdateTimer = nil;
     
     [self.navigationController popToRootViewControllerAnimated:YES];
+    
+#if !TARGET_OS_TV
+    // Touch mod: the menus are landscape only; turn back if the stream was portrait
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [UIViewController attemptRotationToDeviceOrientation];
+    });
+#endif
 }
+
+#if !TARGET_OS_TV
+#pragma mark - Touch mod: side bar requests
+
+- (void) mlEndStream {
+    Log(LOG_I, @"Side bar: end stream");
+    [self returnToMainFrame];
+}
+
+- (StreamConfiguration*) mlStreamConfig {
+    return self.streamConfig;
+}
+
+- (UIView*) mlOverlayHost {
+    return self.view;
+}
+
+// New resolution, frame rate or bitrate can't change inside a running stream
+// (the PC's encoder is set up once), so the stream is ended and resumed at
+// once with the new values. The game keeps running on the PC.
+- (void) mlRestartWithWidth:(int)width height:(int)height fps:(int)fps bitrateKbps:(int)bitrate {
+    UINavigationController* nav = self.navigationController;
+    if (nav == nil || _streamMan == nil) {
+        return;
+    }
+    Log(LOG_I, @"Side bar: reconnect at %dx%d %d FPS %d kbps", width, height, fps, bitrate);
+
+    // Keep the choice for later streams too, like the settings page does
+    DataManager* dataMan = [[DataManager alloc] init];
+    TemporarySettings* s = [dataMan getSettings];
+    [dataMan saveSettingsWithBitrate:bitrate
+                           framerate:fps
+                              height:height
+                               width:width
+                         audioConfig:[s.audioConfig integerValue]
+                    onscreenControls:[s.onscreenControls integerValue]
+                       optimizeGames:s.optimizeGames
+                     multiController:s.multiController
+                     swapABXYButtons:s.swapABXYButtons
+                           audioOnPC:s.playAudioOnPC
+                      preferredCodec:s.preferredCodec
+                      useFramePacing:s.useFramePacing
+                           enableHdr:s.enableHdr
+                      btMouseSupport:s.btMouseSupport
+                   absoluteTouchMode:s.absoluteTouchMode
+                        statsOverlay:s.statsOverlay];
+
+    StreamConfiguration* config = self.streamConfig;
+    config.width = width;
+    config.height = height;
+    config.frameRate = fps;
+    config.bitRate = bitrate;
+
+    UILabel* note = [[UILabel alloc] initWithFrame:self.view.bounds];
+    note.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    note.backgroundColor = [UIColor colorWithWhite:0 alpha:0.75];
+    note.textColor = [UIColor whiteColor];
+    note.textAlignment = NSTextAlignmentCenter;
+    note.font = [UIFont boldSystemFontOfSize:18];
+    note.numberOfLines = 0;
+    note.text = [NSString stringWithFormat:@"正在用新画质重新连接…\n%d×%d · %d FPS · %.1f Mbps", width, height, fps, bitrate / 1000.0];
+    [self.view addSubview:note];
+
+    [_statsUpdateTimer invalidate];
+    _statsUpdateTimer = nil;
+    StreamManager* old = _streamMan;
+    _streamMan = nil;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+        [old stopStream];
+        // Give the PC a moment to close the old session before resuming
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSMutableArray* controllers = [nav.viewControllers mutableCopy];
+            NSUInteger index = [controllers indexOfObject:self];
+            if (index == NSNotFound) {
+                return;
+            }
+            StreamFrameViewController* next = [[StreamFrameViewController alloc] init];
+            next.streamConfig = config;
+            controllers[index] = next;
+            [nav setViewControllers:controllers animated:NO];
+        });
+    });
+}
+#endif
 
 // This will fire if the user opens control center or gets a low battery message
 - (void)applicationWillResignActive:(NSNotification *)notification {

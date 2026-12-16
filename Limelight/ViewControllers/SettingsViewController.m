@@ -327,8 +327,27 @@ BOOL isCustomResolution(CGSize res) {
     y = [self addTouchModLabel:@"按键层中五指同时点屏幕可呼出键盘" at:y x:x width:width like:sampleLabel tag:0];
     y += 12;
 
-    y = [self addTouchModSwitchTitled:@"右侧快捷面板（从右边缘向左滑出）" key:ML_EDGE_PANEL_KEY on:MLEdgePanelOn() at:y x:x width:width like:sampleLabel];
-    y = [self addTouchModSwitchTitled:@"自定义屏幕按键（在快捷面板里添加和摆放）" key:ML_CUSTOM_KEYS_KEY on:MLCustomKeysOn() at:y x:x width:width like:sampleLabel];
+    y = [self addTouchModSwitchTitled:@"侧边栏（屏幕边上的小把手，向内滑出；长按把手可移动）" key:ML_EDGE_PANEL_KEY on:MLEdgePanelOn() at:y x:x width:width like:sampleLabel];
+    y = [self addTouchModSwitchTitled:@"自定义屏幕按键（在侧边栏里长按「自定义按键」编辑）" key:ML_CUSTOM_KEYS_KEY on:MLCustomKeysOn() at:y x:x width:width like:sampleLabel];
+
+    y = [self addTouchModLabel:@"串流分辨率" at:y x:x width:width like:sampleLabel tag:0];
+    UISegmentedControl* follow = [[UISegmentedControl alloc] initWithItems:@[@"按上面的设置", @"跟随本机屏幕", @"跟随电脑 1920×1080"]];
+    follow.frame = CGRectMake(x, y, width, 29);
+    follow.selectedSegmentIndex = MLResFollow();
+    follow.accessibilityIdentifier = ML_RES_FOLLOW_KEY;
+    [follow addTarget:self action:@selector(touchModIndexChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.scrollView addSubview:follow];
+    y = CGRectGetMaxY(follow.frame) + 16;
+
+    y = [self addTouchModLabel:@"手柄在电脑上是（屏幕手柄、自定义手柄键、MFi 手柄）" at:y x:x width:width like:sampleLabel tag:0];
+    UISegmentedControl* pad = [[UISegmentedControl alloc] initWithItems:@[@"Xbox · XInput（默认）", @"PlayStation · DirectInput"]];
+    pad.frame = CGRectMake(x, y, width, 29);
+    pad.selectedSegmentIndex = MLPadTypePS() ? 1 : 0;
+    pad.accessibilityIdentifier = ML_PAD_TYPE_KEY;
+    [pad addTarget:self action:@selector(touchModIndexChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.scrollView addSubview:pad];
+    y = CGRectGetMaxY(pad.frame) + 16;
+
     y = [self addTouchModSwitchTitled:@"外接键盘 / 手柄" key:ML_EXT_KEYBOARD_KEY on:MLExtKeyboardOn() at:y x:x width:width like:sampleLabel];
     y = [self addTouchModSwitchTitled:@"iOS 12 键盘直连（按下立刻发送，可以按住不放）" key:ML_FAST_KEYBOARD_KEY on:MLFastKeyboardOn() at:y x:x width:width like:sampleLabel];
     [self addTouchModLabel:@"键盘直连也适用于键盘模式的蓝牙手柄；MFi 手柄一直照常支持" at:y x:x width:width like:sampleLabel tag:0];
@@ -343,6 +362,10 @@ BOOL isCustomResolution(CGSize res) {
     [selector addTarget:self action:@selector(touchModSwitchChanged:) forControlEvents:UIControlEventValueChanged];
     [self.scrollView addSubview:selector];
     return CGRectGetMaxY(selector.frame) + 16;
+}
+
+- (void) touchModIndexChanged:(UISegmentedControl*)selector {
+    [[NSUserDefaults standardUserDefaults] setInteger:selector.selectedSegmentIndex forKey:selector.accessibilityIdentifier];
 }
 
 - (void) touchModSwitchChanged:(UISegmentedControl*)selector {

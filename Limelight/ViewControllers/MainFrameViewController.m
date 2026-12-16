@@ -645,6 +645,19 @@ static NSMutableSet* hostList;
     
     _streamConfig.height = [streamSettings.height intValue];
     _streamConfig.width = [streamSettings.width intValue];
+#if !TARGET_OS_TV
+    // Touch mod: resolution follows this device's screen or the PC (Sunshine
+    // switches the PC's display to whatever is asked for when set to "auto")
+    if (MLResFollow() == 1) {
+        CGSize device = MLDeviceStreamSize();
+        _streamConfig.width = (int)device.width;
+        _streamConfig.height = (int)device.height;
+    }
+    else if (MLResFollow() == 2) {
+        _streamConfig.width = 1920;
+        _streamConfig.height = 1080;
+    }
+#endif
 #if TARGET_OS_TV
     // Don't allow streaming 4K on the Apple TV HD
     struct utsname systemInfo;

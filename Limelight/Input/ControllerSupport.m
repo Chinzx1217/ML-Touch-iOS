@@ -618,6 +618,12 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
         }
     }
 
+#if !TARGET_OS_TV
+    // Touch mod: the gamepad type the PC creates is a user choice. Xbox 360
+    // (XInput) suits most games; PlayStation DS4 also serves DirectInput games.
+    type = MLPadTypePS() ? LI_CTYPE_PS : LI_CTYPE_XBOX;
+#endif
+
     // Report the new controller to the host
     // NB: This will fail if the connection hasn't been fully established yet
     // and we will try again later.

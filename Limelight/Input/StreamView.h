@@ -18,6 +18,17 @@
 
 @end
 
+// Touch mod: what the side bar asks of the stream screen
+@protocol MLStreamControl <NSObject>
+- (void) mlEndStream;
+// Reconnect at once with new picture settings (also saved for later streams)
+- (void) mlRestartWithWidth:(int)width height:(int)height fps:(int)fps bitrateKbps:(int)bitrate;
+- (StreamConfiguration*) mlStreamConfig;
+// The screen's root view: the side bar and keyboards sit there, above the
+// stream, so moving the picture out of the keyboard's way does not move them
+- (UIView*) mlOverlayHost;
+@end
+
 #if TARGET_OS_TV
 @interface StreamView : UIView <X1KitMouseDelegate, UITextFieldDelegate>
 #else
@@ -30,6 +41,9 @@
 - (void) showOnScreenControls;
 - (void) showTouchModeStatus;
 - (OnScreenControlsLevel) getCurrentOscState;
+
+// Touch mod: set by StreamFrameViewController before setupStreamView
+@property (nonatomic, weak) id<MLStreamControl> mlControl;
 
 #if !TARGET_OS_TV
 - (void) updateCursorLocation:(CGPoint)location isMouse:(BOOL)isMouse;

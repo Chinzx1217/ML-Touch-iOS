@@ -39,6 +39,36 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
 }
 #endif
 
+#if !TARGET_OS_TV
+// Touch mod: the stream screen may turn to portrait; every other screen stays
+// landscape as before.
+- (UIInterfaceOrientationMask)application:(UIApplication *)application supportedInterfaceOrientationsForWindow:(UIWindow *)window {
+    UIViewController* top = window.rootViewController;
+    for (int i = 0; i < 16 && top != nil; i++) {
+        if (top.presentedViewController != nil && !top.presentedViewController.isBeingDismissed) {
+            top = top.presentedViewController;
+        }
+        else if ([top isKindOfClass:[UINavigationController class]]) {
+            top = ((UINavigationController*)top).topViewController;
+        }
+        else if ([top respondsToSelector:NSSelectorFromString(@"frontViewController")]) {
+            UIViewController* front = [top valueForKey:@"frontViewController"];
+            if (front == nil || front == top) {
+                break;
+            }
+            top = front;
+        }
+        else {
+            break;
+        }
+    }
+    if ([top isKindOfClass:NSClassFromString(@"StreamFrameViewController")]) {
+        return UIInterfaceOrientationMaskAllButUpsideDown | UIInterfaceOrientationMaskPortraitUpsideDown;
+    }
+    return UIInterfaceOrientationMaskLandscape;
+}
+#endif
+
 - (void)applicationWillResignActive:(UIApplication *)application
 {
     // Sent when the application is about to move from active to inactive state. This can occur for certain types of temporary interruptions (such as an incoming phone call or SMS message) or when the user quits the application and it begins the transition to the background state.
