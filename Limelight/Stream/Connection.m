@@ -10,6 +10,8 @@
 #import "Utils.h"
 
 #import <VideoToolbox/VideoToolbox.h>
+#import <os/lock.h>
+#import "TemporarySettings.h"
 
 #define SDL_MAIN_HANDLED
 #import <SDL.h>
@@ -45,6 +47,38 @@ static int audioFrameSize;
 
 static VideoDecoderRenderer* renderer;
 
+// Touch mod: ultra-low-latency audio and the performance overlay's counters
+static BOOL mlUltraLow;
+static os_unfair_lock mlPerfLock = OS_UNFAIR_LOCK_INIT;
+static ml_render_stats_t mlRenderStats;
+
+void MLPerfNoteRendered(int deviceLatencyMs)
+{
+    os_unfair_lock_lock(&mlPerfLock);
+    mlRenderStats.renderedFrames++;
+    if (deviceLatencyMs >= 0 && deviceLatencyMs < 1000) {
+        mlRenderStats.deviceLatencySumMs += deviceLatencyMs;
+        mlRenderStats.deviceLatencyCount++;
+    }
+    os_unfair_lock_unlock(&mlPerfLock);
+}
+
+BOOL MLPerfGet(video_stats_t* lastSecond, ml_render_stats_t* render)
+{
+    os_unfair_lock_lock(&mlPerfLock);
+    *render = mlRenderStats;
+    os_unfair_lock_unlock(&mlPerfLock);
+
+    if (videoStatsLock == nil) {
+        memset(lastSecond, 0, sizeof(*lastSecond));
+        return NO;
+    }
+    [videoStatsLock lock];
+    *lastSecond = lastVideoStats;
+    [videoStatsLock unlock];
+    return lastSecond->endTime != 0;
+}
+
 int DrDecoderSetup(int videoFormat, int width, int height, int redrawRate, void* context, int drFlags)
 {
     [renderer setupWithVideoFormat:videoFormat width:width height:height frameRate:redrawRate];
@@ -52,6 +86,9 @@ int DrDecoderSetup(int videoFormat, int width, int height, int redrawRate, void*
     activeVideoFormat = videoFormat;
     memset(&currentVideoStats, 0, sizeof(currentVideoStats));
     memset(&lastVideoStats, 0, sizeof(lastVideoStats));
+    os_unfair_lock_lock(&mlPerfLock);
+    memset(&mlRenderStats, 0, sizeof(mlRenderStats));
+    os_unfair_lock_unlock(&mlPerfLock);
     return 0;
 }
 
@@ -236,7 +273,12 @@ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, v
     
     // Disable lowering volume of other audio streams (SDL sets AVAudioSessionCategoryOptionDuckOthers by default)
     [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback withOptions:AVAudioSessionCategoryOptionMixWithOthers error:nil];
-    
+
+    if (mlUltraLow) {
+        // Ask iOS for the smallest hardware buffer (5 ms) so sound leaves sooner
+        [[AVAudioSession sharedInstance] setPreferredIOBufferDuration:0.005 error:nil];
+    }
+
     return 0;
 }
 
@@ -266,7 +308,8 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
     
     // Don't queue if there's already more than 30 ms of audio data waiting
     // in Moonlight's audio queue.
-    if (LiGetPendingAudioDuration() > 30) {
+    // (Ultra-low-latency mode: 20 ms, so sound never lags far behind the picture)
+    if (LiGetPendingAudioDuration() > (mlUltraLow ? 20 : 30)) {
         return;
     }
     
@@ -275,7 +318,8 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
     if (decodeLen > 0) {
         // Provide backpressure on the queue to ensure too many frames don't build up
         // in SDL's audio queue.
-        while (SDL_GetQueuedAudioSize(audioDevice) / audioFrameSize > 10) {
+        // (Ultra-low-latency mode keeps at most 3 frames, about 15 ms with 5 ms frames)
+        while (SDL_GetQueuedAudioSize(audioDevice) / audioFrameSize > (mlUltraLow ? 3 : 10)) {
             SDL_Delay(1);
         }
         
@@ -414,6 +458,7 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
 
     renderer = myRenderer;
     _callbacks = callbacks;
+    mlUltraLow = MLUltraLowLatency();
 
     LiInitializeStreamConfiguration(&_streamConfig);
     _streamConfig.width = config.width;

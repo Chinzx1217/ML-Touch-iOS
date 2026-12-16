@@ -63,6 +63,8 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     MLXGlassKeyboard* glassKeyboard;
     MLXKeyRow* keyRow;
     CGRect mlSystemKeyboardFrame;
+    MLXPerfOverlay* perfOverlay;
+    MLXGyro* gyro;
 #endif
 
     id<UserInteractionDelegate> interactionDelegate;
@@ -240,7 +242,30 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
             }
             strongSelf->customKeys.hidden = !on;
         };
+        sideBar.perfChanged = ^{
+            StreamView* strongSelf = weakSelf;
+            if (strongSelf != nil) {
+                [strongSelf->perfOverlay refreshSettings];
+            }
+        };
+        sideBar.gyroChanged = ^{
+            StreamView* strongSelf = weakSelf;
+            if (strongSelf != nil) {
+                [strongSelf->gyro refresh];
+            }
+        };
     }
+
+    // Performance overlay (off unless switched on) and gyro (off unless switched on)
+    perfOverlay = [[MLXPerfOverlay alloc] initWithFrame:CGRectZero];
+    perfOverlay.streamInfo = ^NSString* {
+        StreamConfiguration* config = [weakSelf.mlControl mlStreamConfig];
+        if (config == nil) {
+            return @"";
+        }
+        return [NSString stringWithFormat:@"%d×%d · %d FPS · %.0f Mbps", config.width, config.height, config.frameRate, config.bitRate / 1000.0];
+    };
+    gyro = [[MLXGyro alloc] init];
 
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(mlKeyboardWillChange:)
                                                  name:UIKeyboardWillChangeFrameNotification object:nil];
@@ -261,6 +286,12 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         return;
     }
     // Above the stream and above whatever the screen added after it
+    if (perfOverlay != nil) {
+        [host addSubview:perfOverlay];
+        [host bringSubviewToFront:perfOverlay];
+        [perfOverlay refreshSettings];
+        [perfOverlay setNeedsLayout];
+    }
     for (UIView* view in @[customKeys ?: [NSNull null], sideBar ?: [NSNull null]]) {
         if (![view isKindOfClass:[UIView class]]) {
             continue;
@@ -269,6 +300,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         [host addSubview:view];
         [host bringSubviewToFront:view];
     }
+    [gyro refresh];
 }
 
 - (void)willMoveToWindow:(UIWindow *)newWindow {
@@ -280,6 +312,9 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         [glassKeyboard releaseAll];
         [keyRow releaseAll];
         [sideBar stop];
+        [perfOverlay stop];
+        [perfOverlay removeFromSuperview];
+        [gyro stop];
         mlxPadFlags = 0;
         mlxPadLT = mlxPadRT = 0;
         if (mlxPadArrived) {

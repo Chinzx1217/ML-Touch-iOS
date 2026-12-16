@@ -69,6 +69,8 @@
 | ⚡ 快捷键 | Esc、Tab、Enter、Delete、Alt+F4、Alt+Enter、复制、粘贴、剪切、全选、撤销、任务管理器、显示桌面、截图、F11 |
 | ▣ 画质 | 分辨率（跟随本机 / 跟随电脑 / 其他）、帧率、码率、手柄类型，点「应用」几秒内用新画质重连，不用退出 |
 | ✚ 自定义按键 | 点一下开 / 关，长按进入编辑 |
+| ◎ 陀螺仪 | 点一下开 / 关陀螺仪瞄准，长按调模式、灵敏度、上下反转 |
+| ▤ 性能显示 | 开 / 关左上角的性能信息，每一项都可以单独开关 |
 | 结束串流 | 连点两次才结束（原来从左边缘滑动退出的手势已取消，不会再误触） |
 
 > Ctrl+Alt+Del 是 Windows 的安全键，任何远程软件都无法发送；要结束程序请用「任务管理器」。
@@ -76,6 +78,26 @@
 键盘上方那一排按键可以点「✎ 编辑」自己选要放哪些键。连着蓝牙键盘时 iOS 只显示这一排、不显示键盘，这时会自动弹出透明键盘。
 
 中文输入：拼音选字的过程不会发出去，选好字后整段一次发送，不会重复。
+
+## 超低延迟模式（音游，默认关闭）
+
+在侧边栏「画质」或设置页打开，重新连接后生效：
+
+- 每一帧收齐就马上交给解码器，不等屏幕刷新，也不留缓冲帧
+- 解码好立刻显示
+- 声音缓冲从约 50 ms 缩短到约 15 ms，iOS 音频缓冲设成 5 ms
+- 固定 60 FPS
+
+清晰度不变（码率、分辨率照旧）。代价是网络不稳时画面可能偶尔抖一下。
+
+## 性能显示（默认关闭）
+
+左上角的小框，每一项都可以单独开关：网络延迟、电脑处理（截屏 + 编码）、设备接收、估算总延迟、电脑 FPS、本机 FPS、网络丢帧、本机 CPU、画质信息。每秒只更新一次文字，几乎不占性能。电脑的 CPU / 显卡占用 Sunshine 不会传过来，所以没有这一项。
+
+## 陀螺仪（默认关闭）
+
+- **瞄准**：转动 iPad 就像移动鼠标。原神、鸣潮这类用鼠标转视角 / 瞄准的电脑游戏都能用。
+- **体感手柄**：电脑上出现一个带陀螺仪的 PlayStation 手柄，iPad 的陀螺仪和加速度计数据会传过去。只有本身支持手柄陀螺仪的游戏（或用 Steam 输入映射）才会用到；切换后要重新连接一次。
 
 ## 竖屏
 
@@ -113,7 +135,7 @@
 不需要自己有 Mac。推送到 `touch-ios12` 分支，GitHub Actions 就会编出**未签名**的 IPA（在该次运行的 Artifacts 里，名字是 `Moonlight-Touch`）。
 
 ```
-git clone --recursive -b touch-ios12 https://github.com/Chinzx1217/moonlight-touch.git
+git clone --recursive -b touch-ios12 https://github.com/Chinzx1217/ML-Touch-iOS.git
 ```
 
 装到设备上要自己签名（Impactor、Sideloadly 等）。只改文档时，提交信息里加 `[skip ci]` 就不会触发编译。
@@ -143,6 +165,8 @@ git clone --recursive -b touch-ios12 https://github.com/Chinzx1217/moonlight-tou
 |---|---|
 | `Limelight/Input/MLKeyOverlay.h` | 按键层、手势、键位编辑 |
 | `Limelight/Input/StreamView.m` | 多点触控直传、各种方式的切换 |
+| `Limelight/Input/MLStreamExtras.h` | 侧边栏、自定义按键、透明键盘、性能显示、陀螺仪 |
+| `Limelight/Stream/VideoDecoderRenderer.m`、`Connection.m` | 超低延迟模式、性能统计 |
 | `Limelight/Database/TemporarySettings.h` | 操作方式和设置项 |
 | `Limelight/ViewControllers/MainFrameViewController.m` | 连接时的选单、预设电脑 |
 | `Limelight/ViewControllers/SettingsViewController.m` | 设置页的触控区块 |

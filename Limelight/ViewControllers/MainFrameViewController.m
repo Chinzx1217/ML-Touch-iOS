@@ -657,6 +657,10 @@ static NSMutableSet* hostList;
         _streamConfig.width = 1920;
         _streamConfig.height = 1080;
     }
+    // Ultra-low-latency mode always runs at 60 FPS (a new frame every 16.7 ms)
+    if (MLUltraLowLatency() && _streamConfig.frameRate < 60) {
+        _streamConfig.frameRate = 60;
+    }
 #endif
 #if TARGET_OS_TV
     // Don't allow streaming 4K on the Apple TV HD

@@ -8,6 +8,8 @@
 
 #import "VideoDecoderRenderer.h"
 #import "StreamView.h"
+#import "Connection.h"
+#import "TemporarySettings.h"
 
 #include <libavcodec/avcodec.h>
 #include <libavcodec/cbs.h>
@@ -35,6 +37,12 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     
     CADisplayLink* _displayLink;
     BOOL framePacing;
+
+    // Touch mod ultra-low-latency mode: a thread that hands each frame to the
+    // decoder the moment it is complete instead of waiting for the next vsync
+    BOOL _ultraLow;
+    volatile BOOL _ultraStop;
+    dispatch_semaphore_t _ultraDone;
 }
 
 - (void)reinitializeDisplayLayer
@@ -85,7 +93,12 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     _callbacks = callbacks;
     _streamAspectRatio = aspectRatio;
     framePacing = useFramePacing;
-    
+    _ultraLow = MLUltraLowLatency();
+    if (_ultraLow) {
+        // Frame pacing holds one frame back on purpose: not wanted here
+        framePacing = NO;
+    }
+
     parameterSetBuffers = [[NSMutableArray alloc] init];
     
     [self reinitializeDisplayLayer];
@@ -101,6 +114,16 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
 
 - (void)start
 {
+    if (_ultraLow) {
+        _ultraStop = NO;
+        _ultraDone = dispatch_semaphore_create(0);
+        NSThread* thread = [[NSThread alloc] initWithTarget:self selector:@selector(mlUltraLowLoop) object:nil];
+        thread.name = @"ML ultra-low-latency video";
+        thread.qualityOfService = NSQualityOfServiceUserInteractive;
+        [thread start];
+        return;
+    }
+
     _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(displayLinkCallback:)];
     if (@available(iOS 15.0, tvOS 15.0, *)) {
         _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(self->frameRate, self->frameRate, self->frameRate);
@@ -140,8 +163,38 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     }
 }
 
+- (void)mlUltraLowLoop
+{
+    VIDEO_FRAME_HANDLE handle;
+    PDECODE_UNIT du;
+
+    // Sleeps until a whole frame has arrived, then submits it at once.
+    // Every frame is still decoded (skipping one would break the frames after it).
+    while (!_ultraStop && LiWaitForNextVideoFrame(&handle, &du)) {
+        __block int ret = DR_OK;
+        // The display layer belongs to the main thread, like in the normal path
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            ret = DrSubmitDecodeUnit(du);
+        });
+        LiCompleteVideoFrame(handle, ret);
+    }
+
+    dispatch_semaphore_signal(_ultraDone);
+}
+
 - (void)stop
 {
+    if (_ultraLow) {
+        _ultraStop = YES;
+        LiWakeWaitForVideoFrame();
+        // The frame queue is freed after this returns, so let the thread finish
+        // first. Never called on the main thread (the connection stops on a
+        // background queue), but never wait forever either.
+        if (_ultraDone != nil && ![NSThread isMainThread]) {
+            dispatch_semaphore_wait(_ultraDone, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
+        }
+        return;
+    }
     [_displayLink invalidate];
 }
 
@@ -594,9 +647,21 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         return DR_NEED_IDR;
     }
 
+    if (_ultraLow) {
+        // Show this frame as soon as it is decoded, ignoring its timestamp
+        CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, YES);
+        if (attachments != NULL && CFArrayGetCount(attachments) > 0) {
+            CFMutableDictionaryRef dict = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
+            CFDictionarySetValue(dict, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
+        }
+    }
+
     // Enqueue the next frame
     [self->displayLayer enqueueSampleBuffer:sampleBuffer];
-    
+
+    // Performance overlay: frames shown here, and how long this one waited on the device
+    MLPerfNoteRendered((int)(LiGetMillis() - du->receiveTimeMs));
+
     if (du->frameType == FRAME_TYPE_IDR) {
         // Ensure the layer is visible now
         self->displayLayer.hidden = NO;

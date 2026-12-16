@@ -655,7 +655,13 @@
 
 - (void) setMotionEventState:(uint16_t)controllerNumber motionType:(uint8_t)motionType reportRateHz:(uint16_t)reportRateHz {
     Log(LOG_I, @"Set motion state on gamepad %d: %02x %u Hz", controllerNumber, motionType, reportRateHz);
-    
+
+    // Touch mod: the iPad's own gyro can feed the on-screen PlayStation pad (MLXGyro)
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"MLXMotionStateNotification" object:nil
+                                                      userInfo:@{@"controller": @(controllerNumber),
+                                                                 @"type": @(motionType),
+                                                                 @"rate": @(reportRateHz)}];
+
     [_controllerSupport setMotionEventState:controllerNumber motionType:motionType reportRateHz:reportRateHz];
 }
 

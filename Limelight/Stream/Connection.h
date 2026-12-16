@@ -23,6 +23,17 @@ typedef struct {
     int minHostProcessingLatency;
 } video_stats_t;
 
+// Touch mod performance overlay: running totals since the stream started.
+// The overlay samples these once a second and works out per-second values.
+typedef struct {
+    long long renderedFrames;      // frames handed to the decoder on this device
+    long long deviceLatencySumMs;  // sum of (first packet received -> handed to decoder)
+    long long deviceLatencyCount;
+} ml_render_stats_t;
+
+void MLPerfNoteRendered(int deviceLatencyMs);
+BOOL MLPerfGet(video_stats_t* lastSecond, ml_render_stats_t* render);
+
 @interface Connection : NSOperation <NSStreamDelegate>
 
 -(id) initWithConfig:(StreamConfiguration*)config renderer:(VideoDecoderRenderer*)myRenderer connectionCallbacks:(id<ConnectionCallbacks>)callbacks;

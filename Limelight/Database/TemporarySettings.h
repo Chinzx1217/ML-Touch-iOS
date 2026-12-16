@@ -107,6 +107,37 @@ static inline BOOL MLPadTypePS(void) { return [[NSUserDefaults standardUserDefau
 #define ML_RES_FOLLOW_KEY     @"mlResFollow"
 static inline NSInteger MLResFollow(void) { return [[NSUserDefaults standardUserDefaults] integerForKey:ML_RES_FOLLOW_KEY]; }
 
+// Ultra-low-latency mode (rhythm games): frames go to the decoder the moment they
+// arrive (no display-link wait, no frame pacing) and the audio queue is kept short
+#define ML_ULTRA_LOW_KEY      @"mlUltraLow"
+static inline BOOL MLUltraLowLatency(void) { return MLBoolSetting(ML_ULTRA_LOW_KEY, NO); }
+
+// Performance overlay: off by default, each line switchable on its own
+#define ML_PERF_ON_KEY        @"mlPerfOn"
+#define ML_PERF_ITEMS_KEY     @"mlPerfItems"
+#define ML_PERF_NET       (1 << 0)   // network round trip
+#define ML_PERF_HOST      (1 << 1)   // PC capture + encode time
+#define ML_PERF_DEVICE    (1 << 2)   // receive + queue on this device
+#define ML_PERF_TOTAL     (1 << 3)   // estimated end-to-end
+#define ML_PERF_HOST_FPS  (1 << 4)   // frames the PC delivered per second
+#define ML_PERF_DEV_FPS   (1 << 5)   // frames this device showed per second
+#define ML_PERF_DROPS     (1 << 6)   // frames lost on the network
+#define ML_PERF_VIDEO     (1 << 7)   // resolution / bitrate / codec
+#define ML_PERF_CPU       (1 << 8)   // this app's CPU use on the device
+static inline BOOL MLPerfOn(void) { return MLBoolSetting(ML_PERF_ON_KEY, NO); }
+static inline NSInteger MLPerfItems(void) {
+    id v = [[NSUserDefaults standardUserDefaults] objectForKey:ML_PERF_ITEMS_KEY];
+    return v ? [v integerValue] : (ML_PERF_NET | ML_PERF_TOTAL | ML_PERF_HOST_FPS | ML_PERF_DEV_FPS);
+}
+
+// Gyro: 0 = off, 1 = gyro aim (turns into mouse movement, works in any PC game),
+// 2 = gamepad motion (the PlayStation pad the PC sees gets real gyro/accel data)
+#define ML_GYRO_MODE_KEY      @"mlGyroMode"
+#define ML_GYRO_SENS_KEY      @"mlGyroSens"
+#define ML_GYRO_INVERT_KEY    @"mlGyroInvertY"
+static inline NSInteger MLGyroMode(void) { return [[NSUserDefaults standardUserDefaults] integerForKey:ML_GYRO_MODE_KEY]; }
+static inline float MLGyroSensitivity(void) { return MLFloatSetting(ML_GYRO_SENS_KEY, 1.0f, 0.2f, 4.0f); }
+
 // Device screen in landscape pixels (iPad mini 2: 2048x1536)
 static inline CGSize MLDeviceStreamSize(void) {
     CGSize native = [UIScreen mainScreen].nativeBounds.size;

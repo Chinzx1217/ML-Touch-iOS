@@ -23,8 +23,11 @@
 #import <GameController/GameController.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <CoreMotion/CoreMotion.h>
+#include <mach/mach.h>
 #include <Limelight.h>
 #import "TemporarySettings.h"
+#import "Connection.h"
 
 #pragma mark - Sending
 
@@ -128,12 +131,17 @@ static inline void MLXSendPadState(void) {
     short number = (short)MIN(physical, 3);
     short mask = (short)((1 << number) | ((1 << MIN(physical, 4)) - 1));
     if (!mlxPadArrived) {
-        // Tell the PC which kind of pad this is (Xbox or PlayStation)
-        LiSendControllerArrivalEvent((uint8_t)number, (uint16_t)mask, MLPadTypePS() ? LI_CTYPE_PS : LI_CTYPE_XBOX,
-                                     A_FLAG | B_FLAG | X_FLAG | Y_FLAG | UP_FLAG | DOWN_FLAG | LEFT_FLAG | RIGHT_FLAG |
-                                     LB_FLAG | RB_FLAG | PLAY_FLAG | BACK_FLAG | LS_CLK_FLAG | RS_CLK_FLAG | SPECIAL_FLAG,
-                                     LI_CCAP_ANALOG_TRIGGERS);
-        mlxPadArrived = YES;
+        // Tell the PC which kind of pad this is (Xbox or PlayStation). With gyro
+        // set to gamepad motion it is always a PlayStation pad with motion sensors
+        // (the PC only passes motion on for PlayStation pads).
+        BOOL motion = MLGyroMode() == 2;
+        // (fails while the connection is still starting; then it is tried again next time)
+        if (LiSendControllerArrivalEvent((uint8_t)number, (uint16_t)mask, (MLPadTypePS() || motion) ? LI_CTYPE_PS : LI_CTYPE_XBOX,
+                                         A_FLAG | B_FLAG | X_FLAG | Y_FLAG | UP_FLAG | DOWN_FLAG | LEFT_FLAG | RIGHT_FLAG |
+                                         LB_FLAG | RB_FLAG | PLAY_FLAG | BACK_FLAG | LS_CLK_FLAG | RS_CLK_FLAG | SPECIAL_FLAG,
+                                         LI_CCAP_ANALOG_TRIGGERS | (motion ? (LI_CCAP_GYRO | LI_CCAP_ACCEL) : 0)) == 0) {
+            mlxPadArrived = YES;
+        }
     }
     LiSendMultiControllerEvent(number, mask, mlxPadFlags, mlxPadLT, mlxPadRT, 0, 0, 0, 0);
 }
@@ -1118,6 +1126,354 @@ static NSArray<NSArray*>* MLXKeyRowItems(void) {
 
 @end
 
+#pragma mark - Performance overlay
+
+// A small box in a corner, off by default. It reads a few counters once a
+// second and redraws one label, so it costs about nothing while playing.
+@interface MLXPerfOverlay : UIView
+@property (nonatomic, copy) NSString* (^streamInfo)(void);
+- (void)refreshSettings;   // switch on/off and pick lines (settings changed)
+- (void)stop;
+@end
+
+@implementation MLXPerfOverlay {
+    UILabel* _label;
+    NSTimer* _timer;
+    BOOL _ultra;
+    BOOL _haveLast;
+    ml_render_stats_t _lastRender;
+    CFTimeInterval _lastTime;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.userInteractionEnabled = NO;   // fingers go straight through to the game
+        self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
+        self.layer.cornerRadius = 8;
+        _label = [[UILabel alloc] init];
+        _label.numberOfLines = 0;
+        _label.textColor = [UIColor whiteColor];
+        if (@available(iOS 9.0, *)) {
+            _label.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightMedium];
+        }
+        [self addSubview:_label];
+        _ultra = MLUltraLowLatency();
+        self.hidden = YES;
+    }
+    return self;
+}
+
+- (void)refreshSettings {
+    BOOL on = MLPerfOn() && (MLPerfItems() & 0x1FF) != 0;
+    self.hidden = !on;
+    [_timer invalidate];
+    _timer = nil;
+    if (on) {
+        _haveLast = NO;
+        [self tick];
+        _timer = [NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(tick) userInfo:nil repeats:YES];
+    }
+}
+
+- (void)stop {
+    [_timer invalidate];
+    _timer = nil;
+}
+
+// This app's share of the CPU (100% = one core)
+static float MLXAppCpuPercent(void) {
+    thread_array_t threads;
+    mach_msg_type_number_t count;
+    if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) {
+        return -1;
+    }
+    float total = 0;
+    for (mach_msg_type_number_t i = 0; i < count; i++) {
+        thread_basic_info_data_t info;
+        mach_msg_type_number_t infoCount = THREAD_BASIC_INFO_COUNT;
+        if (thread_info(threads[i], THREAD_BASIC_INFO, (thread_info_t)&info, &infoCount) == KERN_SUCCESS &&
+            !(info.flags & TH_FLAGS_IDLE)) {
+            total += info.cpu_usage / (float)TH_USAGE_SCALE * 100.0f;
+        }
+        mach_port_deallocate(mach_task_self(), threads[i]);
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(thread_t));
+    return total;
+}
+
+- (void)tick {
+    NSInteger items = MLPerfItems();
+    video_stats_t sec;
+    ml_render_stats_t render;
+    BOOL haveSec = MLPerfGet(&sec, &render);
+    CFTimeInterval now = CACurrentMediaTime();
+
+    double deviceFps = -1, deviceLatency = -1;
+    if (_haveLast && now > _lastTime) {
+        deviceFps = (render.renderedFrames - _lastRender.renderedFrames) / (now - _lastTime);
+        long long n = render.deviceLatencyCount - _lastRender.deviceLatencyCount;
+        if (n > 0) {
+            deviceLatency = (double)(render.deviceLatencySumMs - _lastRender.deviceLatencySumMs) / n;
+        }
+    }
+    _lastRender = render;
+    _lastTime = now;
+    _haveLast = YES;
+
+    double hostFps = -1, hostLatency = -1, drops = -1;
+    if (haveSec && sec.endTime > sec.startTime) {
+        hostFps = sec.receivedFrames / (sec.endTime - sec.startTime);
+        drops = sec.totalFrames > 0 ? 100.0 * sec.networkDroppedFrames / sec.totalFrames : 0;
+        if (sec.framesWithHostProcessingLatency > 0) {
+            hostLatency = sec.totalHostProcessingLatency / 10.0 / sec.framesWithHostProcessingLatency;
+        }
+    }
+    uint32_t rtt = 0, variance = 0;
+    BOOL haveRtt = LiGetEstimatedRttInfo(&rtt, &variance);
+
+    NSMutableArray<NSString*>* lines = [[NSMutableArray alloc] init];
+    NSString* (^ms)(double) = ^NSString*(double v) {
+        return v < 0 ? @"--" : [NSString stringWithFormat:@"%.1f ms", v];
+    };
+    if (items & ML_PERF_NET) {
+        [lines addObject:haveRtt ? [NSString stringWithFormat:@"网络延迟   %u ms (±%u)", rtt, variance] : @"网络延迟   --"];
+    }
+    if (items & ML_PERF_HOST) {
+        [lines addObject:[NSString stringWithFormat:@"电脑处理   %@", ms(hostLatency)]];
+    }
+    if (items & ML_PERF_DEVICE) {
+        [lines addObject:[NSString stringWithFormat:@"设备接收   %@", ms(deviceLatency)]];
+    }
+    if (items & ML_PERF_TOTAL) {
+        if (haveRtt && deviceLatency >= 0) {
+            // PC + half the round trip + this device + waiting for the screen
+            // (on average half a frame in ultra-low-latency mode, one otherwise)
+            double display = _ultra ? 8.3 : 16.7;
+            double total = MAX(hostLatency, 0) + rtt / 2.0 + deviceLatency + display;
+            [lines addObject:[NSString stringWithFormat:@"总延迟约   %.0f ms", total]];
+        }
+        else {
+            [lines addObject:@"总延迟约   --"];
+        }
+    }
+    if (items & ML_PERF_HOST_FPS) {
+        [lines addObject:hostFps < 0 ? @"电脑 FPS   --" : [NSString stringWithFormat:@"电脑 FPS   %.0f", hostFps]];
+    }
+    if (items & ML_PERF_DEV_FPS) {
+        [lines addObject:deviceFps < 0 ? @"本机 FPS   --" : [NSString stringWithFormat:@"本机 FPS   %.0f", deviceFps]];
+    }
+    if (items & ML_PERF_DROPS) {
+        [lines addObject:drops < 0 ? @"网络丢帧   --" : [NSString stringWithFormat:@"网络丢帧   %.1f%%", drops]];
+    }
+    if (items & ML_PERF_CPU) {
+        float cpu = MLXAppCpuPercent();
+        [lines addObject:cpu < 0 ? @"本机 CPU   --" : [NSString stringWithFormat:@"本机 CPU   %.0f%%", cpu]];
+    }
+    if (items & ML_PERF_VIDEO) {
+        NSString* info = self.streamInfo != nil ? self.streamInfo() : @"";
+        [lines addObject:_ultra ? [info stringByAppendingString:@" · 超低延迟"] : info];
+    }
+    _label.text = [lines componentsJoinedByString:@"\n"];
+    [self setNeedsLayout];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    UIView* host = self.superview;
+    if (host == nil) {
+        return;
+    }
+    CGSize size = [_label sizeThatFits:CGSizeMake(host.bounds.size.width / 2, CGFLOAT_MAX)];
+    CGRect frame = CGRectMake(10, 10, ceil(size.width) + 16, ceil(size.height) + 10);
+    if (@available(iOS 11.0, *)) {
+        frame.origin.x += host.safeAreaInsets.left;
+        frame.origin.y += host.safeAreaInsets.top;
+    }
+    if (!CGRectEqualToRect(self.frame, frame)) {
+        self.frame = frame;
+    }
+    _label.frame = CGRectMake(8, 5, ceil(size.width), ceil(size.height));
+}
+
+@end
+
+#pragma mark - Gyro
+
+// The host asks for motion data of a gamepad: StreamFrameViewController posts
+// this with @"controller", @"type" and @"rate" (0 = stop).
+static NSString* const MLXMotionStateNotification = @"MLXMotionStateNotification";
+
+// Gyro aim: turning the iPad moves the mouse, so it works in every PC game that
+// aims with the mouse (Genshin and others). Gamepad motion: the PlayStation pad
+// the PC sees reports the iPad's real gyro and accelerometer.
+@interface MLXGyro : NSObject
+- (void)refresh;   // start or stop as the settings say
+- (void)stop;
+@end
+
+@implementation MLXGyro {
+    CMMotionManager* _motion;
+    NSOperationQueue* _queue;
+    volatile NSInteger _orientation;
+    NSInteger _mode;
+    float _scale;
+    BOOL _invert;
+    double _remX, _remY;
+    volatile int _motionController;
+    volatile BOOL _wantGyro, _wantAccel;
+    int _retryTicks;
+    id _orientationObserver, _motionObserver;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _motionController = -1;
+        __weak MLXGyro* weakSelf = self;
+        _orientationObserver = [[NSNotificationCenter defaultCenter]
+            addObserverForName:UIApplicationDidChangeStatusBarOrientationNotification object:nil
+                         queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification* note) {
+            [weakSelf readOrientation];
+        }];
+        _motionObserver = [[NSNotificationCenter defaultCenter]
+            addObserverForName:MLXMotionStateNotification object:nil queue:nil usingBlock:^(NSNotification* note) {
+            [weakSelf hostWantsMotion:note.userInfo];
+        }];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:_orientationObserver];
+    [[NSNotificationCenter defaultCenter] removeObserver:_motionObserver];
+    [_motion stopDeviceMotionUpdates];
+}
+
+- (void)readOrientation {
+    _orientation = [UIApplication sharedApplication].statusBarOrientation;
+}
+
+- (void)hostWantsMotion:(NSDictionary*)info {
+    int controller = [info[@"controller"] intValue];
+    int type = [info[@"type"] intValue];
+    BOOL on = [info[@"rate"] intValue] > 0;
+    _motionController = controller;
+    if (type == LI_MOTION_TYPE_GYRO) {
+        _wantGyro = on;
+    }
+    else if (type == LI_MOTION_TYPE_ACCEL) {
+        _wantAccel = on;
+    }
+}
+
+- (void)refresh {
+    _mode = MLGyroMode();
+    _scale = 10.0f * MLGyroSensitivity();     // mouse counts per degree turned
+    _invert = MLBoolSetting(ML_GYRO_INVERT_KEY, NO);
+    [self readOrientation];
+    if (_mode == 0) {
+        [_motion stopDeviceMotionUpdates];
+        return;
+    }
+    if (_motion == nil) {
+        _motion = [[CMMotionManager alloc] init];
+        _queue = [[NSOperationQueue alloc] init];
+        _queue.maxConcurrentOperationCount = 1;
+        _queue.qualityOfService = NSQualityOfServiceUserInteractive;
+    }
+    if (!_motion.deviceMotionAvailable) {
+        Log(LOG_W, @"Touch mod: this device has no gyro");
+        return;
+    }
+    if (_mode == 2) {
+        // Make sure the PC has the PlayStation pad with motion sensors
+        MLXSendPadState();
+    }
+    if (_motion.deviceMotionActive) {
+        return;
+    }
+    _remX = _remY = 0;
+    _motion.deviceMotionUpdateInterval = 1.0 / 100.0;
+    __weak MLXGyro* weakSelf = self;
+    [_motion startDeviceMotionUpdatesToQueue:_queue withHandler:^(CMDeviceMotion* data, NSError* error) {
+        if (data != nil) {
+            [weakSelf handle:data];
+        }
+    }];
+}
+
+- (void)stop {
+    [_motion stopDeviceMotionUpdates];
+    _motionController = -1;
+    _wantGyro = _wantAccel = NO;
+}
+
+- (void)handle:(CMDeviceMotion*)data {
+    // The screen's right and up directions in the device's own axes
+    // (device: x to the right, y to the top, z out of the glass, held upright)
+    double rx, ry, ux, uy;
+    switch (_orientation) {
+        case UIInterfaceOrientationLandscapeLeft:      rx = 0;  ry = 1;  ux = -1; uy = 0;  break;
+        case UIInterfaceOrientationLandscapeRight:     rx = 0;  ry = -1; ux = 1;  uy = 0;  break;
+        case UIInterfaceOrientationPortraitUpsideDown: rx = -1; ry = 0;  ux = 0;  uy = -1; break;
+        default:                                       rx = 1;  ry = 0;  ux = 0;  uy = 1;  break;
+    }
+    const double deg = 180.0 / M_PI;
+    CMRotationRate r = data.rotationRate;                // rad/s, drift-corrected
+    double pitch = (r.x * rx + r.y * ry) * deg;          // about the screen's left-right line
+    double yaw = (r.x * ux + r.y * uy) * deg;            // about the screen's up-down line
+    double roll = r.z * deg;
+
+    if (_mode == 1) {
+        // Small shakes of the hand are ignored
+        if (fabs(yaw) < 0.8) yaw = 0;
+        if (fabs(pitch) < 0.8) pitch = 0;
+        double dt = 1.0 / 100.0;
+        _remX += -yaw * dt * _scale;                     // turn right -> look right
+        _remY += -pitch * dt * _scale * (_invert ? -1 : 1); // tilt top back -> look up
+        int dx = (int)_remX, dy = (int)_remY;
+        if (dx != 0 || dy != 0) {
+            _remX -= dx;
+            _remY -= dy;
+            LiSendMouseMoveEvent((short)dx, (short)dy);
+        }
+    }
+    else if (_mode == 2 && _motionController < 0) {
+        // The PC hasn't asked for motion yet: once a second make sure the
+        // PlayStation pad is there (the first try can come before the
+        // connection is up)
+        if (++_retryTicks >= 100) {
+            _retryTicks = 0;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!mlxPadArrived) {
+                    MLXSendPadState();
+                }
+            });
+        }
+    }
+    else if (_mode == 2) {
+        // SDL's gamepad axes: x right, y up, z towards the player
+        uint8_t pad = (uint8_t)_motionController;
+        if (_wantGyro) {
+            LiSendControllerMotionEvent(pad, LI_MOTION_TYPE_GYRO, (float)pitch, (float)yaw, (float)roll);
+        }
+        if (_wantAccel) {
+            // iOS reports gravity pointing down in g; SDL wants m/s² pointing up
+            const double g = -9.80665;
+            double ax = data.gravity.x + data.userAcceleration.x;
+            double ay = data.gravity.y + data.userAcceleration.y;
+            double az = data.gravity.z + data.userAcceleration.z;
+            LiSendControllerMotionEvent(pad, LI_MOTION_TYPE_ACCEL,
+                                        (float)((ax * rx + ay * ry) * g),
+                                        (float)((ax * ux + ay * uy) * g),
+                                        (float)(az * g));
+        }
+    }
+}
+
+@end
+
 #pragma mark - Edge handle and side bar
 
 @interface MLXSideBar : UIView
@@ -1132,6 +1488,8 @@ static NSArray<NSArray*>* MLXKeyRowItems(void) {
 @property (nonatomic, copy) int (^currentKbps)(void);
 @property (nonatomic, weak) MLXCustomKeysView* customKeys;
 @property (nonatomic, copy) void (^customKeysSwitched)(BOOL on);
+@property (nonatomic, copy) void (^perfChanged)(void);
+@property (nonatomic, copy) void (^gyroChanged)(void);
 - (void)close;
 - (void)stop;
 @end
@@ -1166,7 +1524,10 @@ static NSString* const MLXHandleYStore = @"mlHandleY";       // centre, fraction
 
     // picture page
     int _pickW, _pickH, _pickFps, _pickKbps, _pickFollow;
-    BOOL _pickPS;
+    BOOL _pickPS, _pickUltra;
+
+    // gyro page: the mode the stream started with (gamepad motion needs a reconnect)
+    NSInteger _gyroStartMode;
 }
 
 static const CGFloat MLXHandleTouchW = 34;
@@ -1180,6 +1541,7 @@ static const CGFloat MLXHandleTouchH = 96;
         self.multipleTouchEnabled = NO;
 
         NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+        _gyroStartMode = MLGyroMode();
         _left = [d integerForKey:MLXHandleSideStore] == 1;
         _handleY = [d objectForKey:MLXHandleYStore] != nil ? [d doubleForKey:MLXHandleYStore] : 0.5;
 
@@ -1336,11 +1698,20 @@ static const CGFloat MLXHandleTouchH = 96;
     custom.tapped = ^{ [weakSelf toggleCustomKeys:weakCustom]; };
     custom.longPressed = ^{ [weakSelf editCustomKeys]; };
     custom.chosen = MLCustomKeysOn();
-    y = [self addTiles:@[keyboard, win, _altTab, more, picture, custom] y:y height:72];
+    MLXButton* gyro = [MLXButton buttonTitled:@"◎\n陀螺仪" tapped:nil];
+    __weak MLXButton* weakGyro = gyro;
+    gyro.tapped = ^{ [weakSelf toggleGyroAim:weakGyro]; };
+    gyro.longPressed = ^{ [weakSelf showGyroPage]; };
+    gyro.chosen = MLGyroMode() != 0;
+    MLXButton* perf = [MLXButton buttonTitled:@"▤\n性能显示" tapped:^{ [weakSelf showPerfPage]; }];
+    perf.chosen = MLPerfOn();
+    y = [self addTiles:@[keyboard, win, _altTab, more, picture, custom, gyro, perf] y:y height:72];
 
     [self addLabel:@"键盘：长按 = 透明键盘 · 自定义按键：长按 = 编辑" y:y size:11 bold:NO alpha:0.45];
     y += 26;
     [self addLabel:@"Alt+Tab：连点切换窗口，停手 1 秒后松开" y:y size:11 bold:NO alpha:0.45];
+    y += 26;
+    [self addLabel:@"陀螺仪：点 = 开/关瞄准 · 长按 = 设置" y:y size:11 bold:NO alpha:0.45];
     y += 34;
 
     _endButton = [MLXButton buttonTitled:@"结束串流" tapped:^{ [weakSelf endTapped]; }];
@@ -1395,6 +1766,7 @@ static const CGFloat MLXHandleTouchH = 96;
     _pickKbps = self.currentKbps != nil ? self.currentKbps() : 20000;
     _pickFollow = (int)MLResFollow();
     _pickPS = MLPadTypePS();
+    _pickUltra = MLUltraLowLatency();
     [self buildPicturePage];
 }
 
@@ -1456,6 +1828,25 @@ static const CGFloat MLXHandleTouchH = 96;
     [self addLabel:@"局域网玩音游：60 FPS、20–40 Mbps 比较稳" y:y size:11 bold:NO alpha:0.45];
     y += 30;
 
+    CGFloat half = (pw - 38) / 2;
+    [self addLabel:@"超低延迟模式（音游）" y:y size:13 bold:NO alpha:0.6];
+    y += 24;
+    MLXButton* ultraOff = [MLXButton buttonTitled:@"普通\n画面最顺" tapped:^{ [weakSelf pickUltra:NO]; }];
+    MLXButton* ultraOn = [MLXButton buttonTitled:@"超低延迟\n画面一到就显示" tapped:^{ [weakSelf pickUltra:YES]; }];
+    ultraOff.titleLabel.font = ultraOn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+    ultraOff.chosen = !_pickUltra;
+    ultraOn.chosen = _pickUltra;
+    ultraOff.frame = CGRectMake(14, y, half, 50);
+    ultraOn.frame = CGRectMake(24 + half, y, half, 50);
+    [_scroll addSubview:ultraOff];
+    [_scroll addSubview:ultraOn];
+    y += 56;
+    UILabel* ultraNote = [self addLabel:@"" y:y size:11 bold:NO alpha:0.45];
+    ultraNote.numberOfLines = 0;
+    ultraNote.text = @"超低延迟：不等屏幕刷新、不留缓冲帧、声音缓冲更短，固定 60 FPS。网络不稳时画面可能偶尔抖一下，清晰度不变。";
+    ultraNote.frame = CGRectMake(18, y, pw - 36, 44);
+    y += 52;
+
     [self addLabel:@"屏幕手柄 / 自定义手柄键在电脑上是" y:y size:13 bold:NO alpha:0.6];
     y += 24;
     MLXButton* xbox = [MLXButton buttonTitled:@"Xbox\nXInput（默认）" tapped:^{ [weakSelf pickPS:NO]; }];
@@ -1463,7 +1854,6 @@ static const CGFloat MLXHandleTouchH = 96;
     xbox.titleLabel.font = ps.titleLabel.font = [UIFont boldSystemFontOfSize:12];
     xbox.chosen = !_pickPS;
     ps.chosen = _pickPS;
-    CGFloat half = (pw - 38) / 2;
     xbox.frame = CGRectMake(14, y, half, 50);
     ps.frame = CGRectMake(24 + half, y, half, 50);
     [_scroll addSubview:xbox];
@@ -1495,6 +1885,9 @@ static const CGFloat MLXHandleTouchH = 96;
 
 - (void)pickFps:(int)fps {
     _pickFps = fps;
+    if (fps < 60) {
+        _pickUltra = NO;   // ultra-low latency always runs at 60
+    }
     CGPoint offset = _scroll.contentOffset;
     [self buildPicturePage];
     _scroll.contentOffset = offset;
@@ -1507,14 +1900,212 @@ static const CGFloat MLXHandleTouchH = 96;
     _scroll.contentOffset = offset;
 }
 
+- (void)pickUltra:(BOOL)ultra {
+    _pickUltra = ultra;
+    if (ultra) {
+        _pickFps = 60;   // more frames = less waiting for the next one
+    }
+    CGPoint offset = _scroll.contentOffset;
+    [self buildPicturePage];
+    _scroll.contentOffset = offset;
+}
+
 - (void)applyPicture {
     NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
     [d setInteger:_pickFollow forKey:ML_RES_FOLLOW_KEY];
     [d setInteger:_pickPS ? 1 : 0 forKey:ML_PAD_TYPE_KEY];
+    [d setBool:_pickUltra forKey:ML_ULTRA_LOW_KEY];
+    if (_pickUltra && _pickFps < 60) {
+        _pickFps = 60;
+    }
     [self close];
     if (self.reconnect != nil) {
         self.reconnect(_pickW, _pickH, _pickFps, _pickKbps);
     }
+}
+
+#pragma mark Gyro page
+
+- (void)toggleGyroAim:(MLXButton*)tile {
+    NSInteger mode = MLGyroMode() != 0 ? 0 : 1;
+    [[NSUserDefaults standardUserDefaults] setInteger:mode forKey:ML_GYRO_MODE_KEY];
+    tile.chosen = mode != 0;
+    if (self.gyroChanged != nil) {
+        self.gyroChanged();
+    }
+}
+
+- (void)showGyroPage {
+    [self clearPage];
+    [self addBackButton];
+    __weak MLXSideBar* weakSelf = self;
+    CGFloat pw = _panel.bounds.size.width;
+    CGFloat half = (pw - 38) / 2;
+    [self addLabel:@"陀螺仪" y:60 size:18 bold:YES alpha:1.0];
+
+    NSInteger mode = MLGyroMode();
+    NSArray* modes = @[@[@"关", @0], @[@"瞄准\n转动 = 鼠标", @1], @[@"体感手柄\nPS 陀螺仪", @2]];
+    NSMutableArray* chips = [[NSMutableArray alloc] init];
+    for (NSArray* m in modes) {
+        NSInteger value = [m[1] integerValue];
+        MLXButton* chip = [MLXButton buttonTitled:m[0] tapped:^{ [weakSelf pickGyroMode:value]; }];
+        chip.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+        chip.chosen = value == mode;
+        [chips addObject:chip];
+    }
+    CGFloat y = [self addTiles:chips y:94 height:54];
+
+    UILabel* sensLabel = [self addLabel:[NSString stringWithFormat:@"灵敏度：%.1f", MLGyroSensitivity()] y:y size:13 bold:NO alpha:0.6];
+    y += 26;
+    UISlider* slider = [[UISlider alloc] initWithFrame:CGRectMake(18, y, pw - 36, 30)];
+    slider.minimumValue = 0.2;
+    slider.maximumValue = 4.0;
+    slider.value = MLGyroSensitivity();
+    slider.minimumTrackTintColor = MLXAccent();
+    objc_setAssociatedObject(slider, "mlxSens", sensLabel, OBJC_ASSOCIATION_ASSIGN);
+    [slider addTarget:self action:@selector(gyroSensMoved:) forControlEvents:UIControlEventValueChanged];
+    [_scroll addSubview:slider];
+    y += 44;
+
+    BOOL invert = MLBoolSetting(ML_GYRO_INVERT_KEY, NO);
+    MLXButton* normal = [MLXButton buttonTitled:@"上下正常" tapped:^{ [weakSelf pickGyroInvert:NO]; }];
+    MLXButton* inverted = [MLXButton buttonTitled:@"上下反转" tapped:^{ [weakSelf pickGyroInvert:YES]; }];
+    normal.titleLabel.font = inverted.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    normal.chosen = !invert;
+    inverted.chosen = invert;
+    normal.frame = CGRectMake(14, y, half, 40);
+    inverted.frame = CGRectMake(24 + half, y, half, 40);
+    [_scroll addSubview:normal];
+    [_scroll addSubview:inverted];
+    y += 54;
+
+    UILabel* note = [self addLabel:@"" y:y size:11 bold:NO alpha:0.5];
+    note.numberOfLines = 0;
+    note.text = @"瞄准：转动 iPad 就像移动鼠标，原神、鸣潮这类用鼠标转视角/瞄准的游戏都能用（原神拉弓瞄准最好用）。\n"
+                @"体感手柄：电脑上会出现带陀螺仪的 PlayStation 手柄，只有本身支持手柄陀螺仪的游戏（或 Steam 输入）才会用到。";
+    CGSize fit = [note sizeThatFits:CGSizeMake(pw - 36, CGFLOAT_MAX)];
+    note.frame = CGRectMake(18, y, pw - 36, ceil(fit.height));
+    y += ceil(fit.height) + 12;
+
+    BOOL padChanged = (mode == 2) != (_gyroStartMode == 2);
+    if (padChanged) {
+        MLXButton* apply = [MLXButton buttonTitled:@"重新连接，让体感手柄生效" tapped:^{ [weakSelf reconnectSame]; }];
+        apply.backgroundColor = MLXAccent();
+        apply.frame = CGRectMake(14, y, pw - 28, 48);
+        [_scroll addSubview:apply];
+        y += 64;
+    }
+    _scroll.contentSize = CGSizeMake(pw, y);
+    [_scroll setContentOffset:CGPointZero animated:NO];
+}
+
+- (void)pickGyroMode:(NSInteger)mode {
+    [[NSUserDefaults standardUserDefaults] setInteger:mode forKey:ML_GYRO_MODE_KEY];
+    if (self.gyroChanged != nil) {
+        self.gyroChanged();
+    }
+    [self showGyroPage];
+}
+
+- (void)pickGyroInvert:(BOOL)invert {
+    [[NSUserDefaults standardUserDefaults] setBool:invert forKey:ML_GYRO_INVERT_KEY];
+    if (self.gyroChanged != nil) {
+        self.gyroChanged();
+    }
+    CGPoint offset = _scroll.contentOffset;
+    [self showGyroPage];
+    _scroll.contentOffset = offset;
+}
+
+- (void)gyroSensMoved:(UISlider*)slider {
+    float value = roundf(slider.value * 10) / 10;
+    [[NSUserDefaults standardUserDefaults] setFloat:value forKey:ML_GYRO_SENS_KEY];
+    UILabel* label = objc_getAssociatedObject(slider, "mlxSens");
+    label.text = [NSString stringWithFormat:@"灵敏度：%.1f", value];
+    if (self.gyroChanged != nil) {
+        self.gyroChanged();
+    }
+}
+
+- (void)reconnectSame {
+    CGSize size = self.currentSize != nil ? self.currentSize() : CGSizeMake(1920, 1080);
+    int fps = self.currentFps != nil ? self.currentFps() : 60;
+    int kbps = self.currentKbps != nil ? self.currentKbps() : 20000;
+    [self close];
+    if (self.reconnect != nil) {
+        self.reconnect((int)size.width, (int)size.height, fps, kbps);
+    }
+}
+
+#pragma mark Performance page
+
+- (void)showPerfPage {
+    [self clearPage];
+    [self addBackButton];
+    __weak MLXSideBar* weakSelf = self;
+    CGFloat pw = _panel.bounds.size.width;
+    CGFloat half = (pw - 38) / 2;
+    [self addLabel:@"性能显示" y:60 size:18 bold:YES alpha:1.0];
+
+    BOOL on = MLPerfOn();
+    MLXButton* off = [MLXButton buttonTitled:@"关" tapped:^{ [weakSelf setPerfOn:NO]; }];
+    MLXButton* show = [MLXButton buttonTitled:@"显示在左上角" tapped:^{ [weakSelf setPerfOn:YES]; }];
+    off.titleLabel.font = show.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    off.chosen = !on;
+    show.chosen = on;
+    off.frame = CGRectMake(14, 94, half, 44);
+    show.frame = CGRectMake(24 + half, 94, half, 44);
+    [_scroll addSubview:off];
+    [_scroll addSubview:show];
+    CGFloat y = 152;
+
+    [self addLabel:@"要显示哪些（可以单独开关）" y:y size:13 bold:NO alpha:0.6];
+    y += 24;
+    NSInteger items = MLPerfItems();
+    NSArray* list = @[
+        @[@"网络延迟", @(ML_PERF_NET)], @[@"电脑处理", @(ML_PERF_HOST)], @[@"设备接收", @(ML_PERF_DEVICE)],
+        @[@"总延迟", @(ML_PERF_TOTAL)], @[@"电脑 FPS", @(ML_PERF_HOST_FPS)], @[@"本机 FPS", @(ML_PERF_DEV_FPS)],
+        @[@"网络丢帧", @(ML_PERF_DROPS)], @[@"本机 CPU", @(ML_PERF_CPU)], @[@"画质信息", @(ML_PERF_VIDEO)],
+    ];
+    NSMutableArray* chips = [[NSMutableArray alloc] init];
+    for (NSArray* item in list) {
+        NSInteger bit = [item[1] integerValue];
+        MLXButton* chip = [MLXButton buttonTitled:item[0] tapped:^{ [weakSelf togglePerfItem:bit]; }];
+        chip.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+        chip.chosen = (items & bit) != 0;
+        [chips addObject:chip];
+    }
+    y = [self addTiles:chips y:y height:42];
+
+    UILabel* note = [self addLabel:@"" y:y size:11 bold:NO alpha:0.5];
+    note.numberOfLines = 0;
+    note.text = @"网络延迟：iPad 和电脑之间来回一趟。\n电脑处理：电脑截屏 + 编码这一帧用的时间（电脑性能够不够就看它）。\n"
+                @"设备接收：这一帧从开始收到交给解码器的时间。\n总延迟：以上加起来再加等屏幕刷新的时间，是估算。\n"
+                @"电脑 FPS：电脑每秒送来多少帧；本机 FPS：iPad 每秒显示多少帧。\n"
+                @"电脑的 CPU/显卡占用 Sunshine 不会传过来，所以没有。\n每秒只更新一次文字，几乎不占性能。";
+    CGSize fit = [note sizeThatFits:CGSizeMake(pw - 36, CGFLOAT_MAX)];
+    note.frame = CGRectMake(18, y, pw - 36, ceil(fit.height));
+    y += ceil(fit.height) + 16;
+    _scroll.contentSize = CGSizeMake(pw, y);
+}
+
+- (void)setPerfOn:(BOOL)on {
+    [[NSUserDefaults standardUserDefaults] setBool:on forKey:ML_PERF_ON_KEY];
+    if (self.perfChanged != nil) {
+        self.perfChanged();
+    }
+    [self showPerfPage];
+}
+
+- (void)togglePerfItem:(NSInteger)bit {
+    NSInteger items = MLPerfItems() ^ bit;
+    [[NSUserDefaults standardUserDefaults] setInteger:items forKey:ML_PERF_ITEMS_KEY];
+    if (self.perfChanged != nil) {
+        self.perfChanged();
+    }
+    CGPoint offset = _scroll.contentOffset;
+    [self showPerfPage];
+    _scroll.contentOffset = offset;
 }
 
 #pragma mark Buttons

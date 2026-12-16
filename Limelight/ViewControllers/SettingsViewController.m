@@ -348,6 +348,18 @@ BOOL isCustomResolution(CGSize res) {
     [self.scrollView addSubview:pad];
     y = CGRectGetMaxY(pad.frame) + 16;
 
+    y = [self addTouchModSwitchTitled:@"超低延迟模式（音游：不等屏幕刷新、不留缓冲，固定 60 FPS）" key:ML_ULTRA_LOW_KEY on:MLUltraLowLatency() at:y x:x width:width like:sampleLabel];
+    y = [self addTouchModSwitchTitled:@"性能显示（左上角；显示哪些项在侧边栏「性能显示」里选）" key:ML_PERF_ON_KEY on:MLPerfOn() at:y x:x width:width like:sampleLabel];
+
+    y = [self addTouchModLabel:@"陀螺仪（侧边栏里点一下开关，长按调灵敏度）" at:y x:x width:width like:sampleLabel tag:0];
+    UISegmentedControl* gyroMode = [[UISegmentedControl alloc] initWithItems:@[@"关", @"瞄准（转动 = 鼠标）", @"体感手柄（PS）"]];
+    gyroMode.frame = CGRectMake(x, y, width, 29);
+    gyroMode.selectedSegmentIndex = MLGyroMode();
+    gyroMode.accessibilityIdentifier = ML_GYRO_MODE_KEY;
+    [gyroMode addTarget:self action:@selector(touchModIndexChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.scrollView addSubview:gyroMode];
+    y = CGRectGetMaxY(gyroMode.frame) + 16;
+
     y = [self addTouchModSwitchTitled:@"外接键盘 / 手柄" key:ML_EXT_KEYBOARD_KEY on:MLExtKeyboardOn() at:y x:x width:width like:sampleLabel];
     y = [self addTouchModSwitchTitled:@"iOS 12 键盘直连（按下立刻发送，可以按住不放）" key:ML_FAST_KEYBOARD_KEY on:MLFastKeyboardOn() at:y x:x width:width like:sampleLabel];
     [self addTouchModLabel:@"键盘直连也适用于键盘模式的蓝牙手柄；MFi 手柄一直照常支持" at:y x:x width:width like:sampleLabel tag:0];

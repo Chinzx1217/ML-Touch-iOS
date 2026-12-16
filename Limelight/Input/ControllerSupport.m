@@ -622,6 +622,12 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     // Touch mod: the gamepad type the PC creates is a user choice. Xbox 360
     // (XInput) suits most games; PlayStation DS4 also serves DirectInput games.
     type = MLPadTypePS() ? LI_CTYPE_PS : LI_CTYPE_XBOX;
+    if (MLGyroMode() == 2 && controller == nil) {
+        // Gyro as gamepad motion: the on-screen pad becomes a PlayStation pad
+        // that reports the iPad's own gyro and accelerometer
+        type = LI_CTYPE_PS;
+        capabilities |= LI_CCAP_GYRO | LI_CCAP_ACCEL;
+    }
 #endif
 
     // Report the new controller to the host
