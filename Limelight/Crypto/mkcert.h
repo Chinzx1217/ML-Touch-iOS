@@ -19,6 +19,7 @@ typedef struct CertKeyPair {
 } CertKeyPair;
 
 struct CertKeyPair generateCertKeyPair(void);
+struct CertKeyPair importCertKeyPair(const void* certPem, int certLen, const void* keyPem, int keyLen);
 void freeCertKeyPair(CertKeyPair);
 #endif
 

@@ -1,0 +1,65 @@
+name: Build IPA (iOS 12, unsigned)
+
+on:
+  push:
+    branches: [touch-ios12]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Xcode and project info
+        run: |
+          xcodebuild -version
+          xcodebuild -list -project Moonlight.xcodeproj
+
+      - name: Build (unsigned, arm64, iOS 12)
+        run: |
+          set -o pipefail
+          COMMON=(-project Moonlight.xcodeproj -configuration Release -sdk iphoneos
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO
+            IPHONEOS_DEPLOYMENT_TARGET=12.0
+            PRODUCT_BUNDLE_IDENTIFIER=com.mltouch.moonlight
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=
+            DEVELOPMENT_TEAM=)
+          # The project ships no shared scheme: use the one xcodebuild creates
+          # for the target, and fall back to a plain target build.
+          if ! xcodebuild "${COMMON[@]}" -scheme Moonlight -derivedDataPath "$PWD/dd" > build-scheme.log 2>&1; then
+            echo "::warning::scheme build failed, errors below; trying a target build"
+            grep -E "error:|xcodebuild: error" build-scheme.log | head -n 80 || true
+            if ! xcodebuild "${COMMON[@]}" -target Moonlight SYMROOT="$PWD/dd/Build/Products" > build-target.log 2>&1; then
+              grep -E "error:|xcodebuild: error" build-target.log | head -n 120 || true
+              tail -n 60 build-target.log
+              exit 1
+            fi
+          fi
+
+      - name: Keep the build logs when the build fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: build-*.log
+
+      - name: Package IPA
+        run: |
+          APP=$(find "$PWD/dd" -type d -name 'Moonlight.app' -path '*Release-iphoneos*' | head -n 1)
+          test -n "$APP"
+          echo "App: $APP"
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
+          lipo -info "$APP/Moonlight"
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry Moonlight-Touch.ipa Payload
+          ls -la Moonlight-Touch.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Moonlight-Touch
+          path: Moonlight-Touch.ipa

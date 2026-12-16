@@ -9,6 +9,7 @@
 @interface CryptoManager : NSObject
 
 + (void) generateKeyPairUsingSSL;
++ (NSData*) presetServerCert;
 + (NSData*) readCertFromFile;
 + (NSData*) readKeyFromFile;
 + (NSData*) readP12FromFile;

@@ -100,6 +100,13 @@ NSString *const deviceName = @"roth";
         // Cut at the brackets
         *address = NSMakeRange(locationOfOpeningBracket + 1, locationOfClosingBracket - locationOfOpeningBracket - 1);
     }
+    else if ([[addressPort componentsSeparatedByString:@":"] count] > 2) {
+        // Touch mod: more than one colon and no brackets is a bare IPv6
+        // address (no port can be given this way). Take all of it.
+        *address = NSMakeRange(0, [addressPort length]);
+        *port = NSMakeRange(NSNotFound, 0);
+        return TRUE;
+    }
     else {
         // It's an IPv4 address, so just cut at the port separator
         *address = NSMakeRange(0, [addressPort rangeOfString:@":"].location);

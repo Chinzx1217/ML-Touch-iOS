@@ -14,6 +14,11 @@
 #import "RelativeTouchHandler.h"
 #import "AbsoluteTouchHandler.h"
 #import "KeyboardInputField.h"
+#if !TARGET_OS_TV
+#import "MLKeyOverlay.h"
+#else
+@class MLKeyOverlay;
+#endif
 
 static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 
@@ -38,7 +43,18 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     double accumulatedMouseDeltaY;
     
     UIResponder* touchHandler;
-    
+
+    // Touch mod: fingers are passed to the host as real touches
+    BOOL nativeTouch;
+    BOOL nativeTouchSuppressed;
+    // Each finger gets a small id (0-15) for as long as it touches the screen,
+    // like a real touch screen reports it. Key: the UITouch, value: its id.
+    NSMutableDictionary<NSValue*, NSNumber*>* nativePointerIds;
+    uint16_t nativePointerIdsInUse;
+
+    // Touch mod: on-screen key layer (keyboard + mouse), nil in the other modes
+    MLKeyOverlay* keyOverlay;
+
     id<UserInteractionDelegate> interactionDelegate;
     NSTimer* interactionTimer;
     BOOL hasUserInteracted;
@@ -67,7 +83,9 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     self->touchHandler = [[RelativeTouchHandler alloc] initWithView:self];
 #else
     // iOS uses RelativeTouchHandler or AbsoluteTouchHandler depending on user preference
-    if (settings.absoluteTouchMode) {
+    BOOL absoluteTouch = MLEffectiveAbsoluteTouch(settings.absoluteTouchMode);
+    nativeTouch = MLNativeTouch();
+    if (absoluteTouch) {
         self->touchHandler = [[AbsoluteTouchHandler alloc] initWithView:self];
     }
     else {
@@ -76,7 +94,26 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     
     onScreenControls = [[OnScreenControls alloc] initWithView:self controllerSup:controllerSupport streamConfig:streamConfig];
     OnScreenControlsLevel level = (OnScreenControlsLevel)[settings.onscreenControls integerValue];
-    if (settings.absoluteTouchMode) {
+    if (nativeTouch) {
+        Log(LOG_I, @"On-screen controls disabled in native multi-touch mode");
+        [onScreenControls setLevel:OnScreenControlsLevelOff];
+    }
+    else if (MLKeyLayer()) {
+        Log(LOG_I, @"On-screen controls replaced by the key layer");
+        [onScreenControls setLevel:OnScreenControlsLevelOff];
+
+        NSInteger layout = MLSessionTouchMode() == ML_TOUCH_KEYS_SHOOTER ? ML_LAYOUT_SHOOTER : ML_LAYOUT_ACTION;
+        keyOverlay = [[MLKeyOverlay alloc] initWithFrame:self.bounds layout:layout storeKey:MLKeyLayoutStoreKey(layout)];
+        __weak StreamView* weakSelf = self;
+        keyOverlay.videoPoint = ^CGPoint(CGPoint viewPoint) {
+            return [weakSelf adjustCoordinatesForVideoArea:viewPoint];
+        };
+        keyOverlay.videoSize = ^CGSize(void) {
+            return [weakSelf getVideoAreaSize];
+        };
+        [self addSubview:keyOverlay];
+    }
+    else if (absoluteTouch) {
         Log(LOG_I, @"On-screen controls disabled in absolute touch mode");
         [onScreenControls setLevel:OnScreenControlsLevelOff];
     }
@@ -318,6 +355,159 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 
 #endif
 
+// Touch mod: native multi-touch is only used when it was picked for this
+// stream and the host (Sunshine) says it understands touch events.
+- (BOOL)nativeTouchActive {
+#if TARGET_OS_TV
+    return NO;
+#else
+    return nativeTouch && (LiGetHostFeatureFlags() & LI_FF_PEN_TOUCH_EVENTS);
+#endif
+}
+
+- (void)endNativeSuppressionIfIdle:(UIEvent *)event {
+    if (!nativeTouchSuppressed) {
+        return;
+    }
+    for (UITouch* touch in [event allTouches]) {
+        if (touch.phase != UITouchPhaseEnded && touch.phase != UITouchPhaseCancelled) {
+            return;
+        }
+    }
+    nativeTouchSuppressed = NO;
+    // The host already let go of every finger (cancel all): start ids afresh
+    [self forgetNativePointerIds];
+}
+
+- (void)forgetNativePointerIds {
+    [nativePointerIds removeAllObjects];
+    nativePointerIdsInUse = 0;
+}
+
+// Touch mod: the smallest free id for a new finger, like a real touch screen
+// (VoidLink does the same). -1 when 16 fingers are already down.
+- (int)takeNativePointerIdFor:(UITouch*)touch {
+    if (nativePointerIds == nil) {
+        nativePointerIds = [[NSMutableDictionary alloc] init];
+    }
+    NSValue* key = [NSValue valueWithNonretainedObject:touch];
+    NSNumber* existing = nativePointerIds[key];
+    if (existing != nil) {
+        return [existing intValue];
+    }
+    for (int i = 0; i < 16; i++) {
+        if (!(nativePointerIdsInUse & (1 << i))) {
+            nativePointerIdsInUse |= (1 << i);
+            nativePointerIds[key] = @(i);
+            return i;
+        }
+    }
+    return -1;
+}
+
+- (int)nativePointerIdFor:(UITouch*)touch {
+    NSNumber* existing = nativePointerIds[[NSValue valueWithNonretainedObject:touch]];
+    return existing != nil ? [existing intValue] : -1;
+}
+
+- (void)releaseNativePointerIdFor:(UITouch*)touch {
+    NSValue* key = [NSValue valueWithNonretainedObject:touch];
+    NSNumber* existing = nativePointerIds[key];
+    if (existing != nil) {
+        nativePointerIdsInUse &= ~(1 << [existing intValue]);
+        [nativePointerIds removeObjectForKey:key];
+    }
+}
+
+- (void)sendNativeTouches:(NSSet *)touches {
+    if (nativeTouchSuppressed) {
+        // The four-finger keyboard gesture cancelled every touch on the host.
+        // Stay quiet until all of those fingers have left the screen.
+        return;
+    }
+    CGSize videoSize = [self getVideoAreaSize];
+
+    for (UITouch* touch in touches) {
+        uint8_t type;
+        int pointerId;
+        switch (touch.phase) {
+            case UITouchPhaseBegan:
+                type = LI_TOUCH_EVENT_DOWN;
+                pointerId = [self takeNativePointerIdFor:touch];
+                break;
+            case UITouchPhaseMoved:
+                type = LI_TOUCH_EVENT_MOVE;
+                pointerId = [self nativePointerIdFor:touch];
+                break;
+            case UITouchPhaseEnded:
+                type = LI_TOUCH_EVENT_UP;
+                pointerId = [self nativePointerIdFor:touch];
+                break;
+            case UITouchPhaseCancelled:
+                type = LI_TOUCH_EVENT_CANCEL;
+                pointerId = [self nativePointerIdFor:touch];
+                break;
+            default:
+                // Stationary fingers have nothing new to report
+                continue;
+        }
+        if (pointerId < 0) {
+            // A finger the host never saw go down (or a 17th finger): skip it
+            continue;
+        }
+
+        CGPoint location = [self adjustCoordinatesForVideoArea:[touch locationInView:self]];
+
+        // Pressure and contact size are unknown on this hardware (0 = not reported)
+        LiSendTouchEvent(type, (uint32_t)pointerId,
+                         location.x / videoSize.width, location.y / videoSize.height,
+                         0.0f, 0.0f, 0.0f, LI_ROT_UNKNOWN);
+
+        if (type == LI_TOUCH_EVENT_UP || type == LI_TOUCH_EVENT_CANCEL) {
+            [self releaseNativePointerIdFor:touch];
+        }
+    }
+}
+
+// Touch mod: say plainly, once the stream is up, whether the fingers really go
+// to the PC as touches. Without this the stream silently fell back to a
+// trackpad mouse when the host did not offer touch, which looked like a bug.
+- (void)showTouchModeStatus {
+#if !TARGET_OS_TV
+    if (!nativeTouch) {
+        return;
+    }
+    BOOL hostTouch = (LiGetHostFeatureFlags() & LI_FF_PEN_TOUCH_EVENTS) != 0;
+    NSString* text = hostTouch
+        ? @"多点触控直传：已开启（每根手指都会传到电脑）"
+        : @"电脑的 Sunshine 没有提供触控，这次只能当鼠标用。\n请在电脑上更新 Sunshine，并在设置里打开「原生笔/触控」。";
+
+    UILabel* label = [[UILabel alloc] init];
+    label.text = text;
+    label.numberOfLines = 0;
+    label.textAlignment = NSTextAlignmentCenter;
+    label.font = [UIFont boldSystemFontOfSize:17];
+    label.textColor = [UIColor whiteColor];
+    label.backgroundColor = hostTouch ? [UIColor colorWithRed:0.10 green:0.45 blue:0.20 alpha:0.85]
+                                      : [UIColor colorWithRed:0.65 green:0.12 blue:0.10 alpha:0.90];
+    label.layer.cornerRadius = 10;
+    label.clipsToBounds = YES;
+    label.userInteractionEnabled = NO;
+
+    CGFloat maxWidth = MIN(self.bounds.size.width - 40, 620);
+    CGSize fit = [label sizeThatFits:CGSizeMake(maxWidth - 32, CGFLOAT_MAX)];
+    label.frame = CGRectMake(0, 0, MIN(maxWidth, fit.width + 32), fit.height + 24);
+    label.center = CGPointMake(self.bounds.size.width / 2, 24 + label.frame.size.height / 2);
+    [self addSubview:label];
+
+    [UIView animateWithDuration:0.6
+                          delay:hostTouch ? 3.0 : 8.0
+                        options:UIViewAnimationOptionCurveEaseIn
+                     animations:^{ label.alpha = 0; }
+                     completion:^(BOOL finished) { [label removeFromSuperview]; }];
+#endif
+}
+
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
     if ([self handleMouseButtonEvent:BUTTON_ACTION_PRESS
                           forTouches:touches
@@ -343,15 +533,46 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     }
 #endif
     
-    if (![onScreenControls handleTouchDownEvent:touches]) {
+    // Touch mod: in native mode every finger goes to the host as a real touch.
+    // The keyboard gesture moves to four fingers so three-finger play is not lost.
+    BOOL native = [self nativeTouchActive];
+    if (native) {
+        [self sendNativeTouches:touches];
+        if ([[event allTouches] count] == 4 && !nativeTouchSuppressed) {
+            LiSendTouchEvent(LI_TOUCH_EVENT_CANCEL_ALL, 0, 0, 0, 0, 0, 0, LI_ROT_UNKNOWN);
+            nativeTouchSuppressed = YES;
+        }
+    }
+
+    // Touch mod: the key layer takes every finger. Stick, camera and two keys
+    // can be four fingers at once, so its keyboard gesture is five fingers.
+    BOOL overlay = NO;
+    NSUInteger keyboardFingers = native ? 4 : 3;
+#if !TARGET_OS_TV
+    if (keyOverlay != nil) {
+        overlay = YES;
+        keyboardFingers = 5;
+        if ([[event allTouches] count] == keyboardFingers) {
+            // The gesture is not game input: let go of everything held so far
+            [keyOverlay releaseAll];
+        }
+        else {
+            [keyOverlay fingersBegan:touches];
+        }
+    }
+#endif
+
+    if (native || overlay || ![onScreenControls handleTouchDownEvent:touches]) {
         // We still inform the touch handler even if we're going trigger the
         // keyboard activation gesture. This is important to ensure the touch
         // handler has a consistent view of touch events to correctly suppress
         // activation of one or two finger gestures when a three finger gesture
         // is triggered.
-        [touchHandler touchesBegan:touches withEvent:event];
-        
-        if ([[event allTouches] count] == 3) {
+        if (!native && !overlay) {
+            [touchHandler touchesBegan:touches withEvent:event];
+        }
+
+        if ([[event allTouches] count] == keyboardFingers) {
             if (isInputingText) {
                 Log(LOG_D, @"Closing the keyboard");
                 [keyInputField resignFirstResponder];
@@ -541,7 +762,18 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 #endif
     
     hasUserInteracted = YES;
-    
+
+    if ([self nativeTouchActive]) {
+        [self sendNativeTouches:touches];
+        return;
+    }
+#if !TARGET_OS_TV
+    if (keyOverlay != nil) {
+        [keyOverlay fingersMoved:touches];
+        return;
+    }
+#endif
+
     if (![onScreenControls handleTouchMovedEvent:touches]) {
         [touchHandler touchesMoved:touches withEvent:event];
     }
@@ -609,12 +841,34 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     }
 #endif
     
+    if ([self nativeTouchActive]) {
+        [self sendNativeTouches:touches];
+        [self endNativeSuppressionIfIdle:event];
+        return;
+    }
+#if !TARGET_OS_TV
+    if (keyOverlay != nil) {
+        [keyOverlay fingersEnded:touches];
+        return;
+    }
+#endif
+
     if (![onScreenControls handleTouchUpEvent:touches]) {
         [touchHandler touchesEnded:touches withEvent:event];
     }
 }
 
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
+    if ([self nativeTouchActive]) {
+        [self sendNativeTouches:touches];
+        [self endNativeSuppressionIfIdle:event];
+    }
+#if !TARGET_OS_TV
+    if (keyOverlay != nil) {
+        // Cancelled fingers must not leave keys or mouse buttons held on the PC
+        [keyOverlay fingersEnded:touches];
+    }
+#endif
     [touchHandler touchesCancelled:touches withEvent:event];
     [self handleMouseButtonEvent:BUTTON_ACTION_RELEASE
                       forTouches:touches

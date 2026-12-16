@@ -8,6 +8,86 @@
 
 #import "Settings+CoreDataClass.h"
 
+// Touch mod: the control mode picked for the stream that is about to start.
+// Stored in NSUserDefaults so the Core Data model stays untouched.
+#define ML_TOUCH_FOLLOW_SETTINGS 0  // whatever the settings page says (original behaviour)
+#define ML_TOUCH_TRACKPAD        1  // trackpad mouse + on-screen controller
+#define ML_TOUCH_ABSOLUTE        2  // tap = click at that spot
+#define ML_TOUCH_NATIVE          3  // real multi-touch passed to the host (Sunshine)
+#define ML_TOUCH_KEYS_ACTION     4  // on-screen key layer, action game keys (keyboard + mouse)
+#define ML_TOUCH_KEYS_SHOOTER    5  // on-screen key layer, shooter keys (keyboard + mouse)
+#define ML_TOUCH_MODE_KEY @"mlSessionTouchMode"
+
+// Settings page values (NSUserDefaults)
+#define ML_DEFAULT_MODE_KEY @"mlDefaultTouchMode"   // 0 = ask at every connection, else ML_TOUCH_* + 100
+#define ML_SENSITIVITY_KEY  @"mlKeySensitivity"     // host pixels per point dragged
+#define ML_KEY_SCALE_KEY    @"mlKeyScale"           // button size multiplier
+#define ML_KEY_ALPHA_KEY    @"mlKeyAlpha"           // button opacity
+
+static inline float MLFloatSetting(NSString* key, float fallback, float min, float max) {
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+    if ([defaults objectForKey:key] == nil) {
+        return fallback;
+    }
+    float value = [defaults floatForKey:key];
+    return value < min ? min : (value > max ? max : value);
+}
+
+#define ML_DIRECT_TAP_KEY   @"mlKeyDirectTap"       // empty areas: NO = trackpad style, YES = click where touched
+
+static inline BOOL MLDirectTap(void) {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:ML_DIRECT_TAP_KEY];
+}
+
+static inline float MLKeySensitivity(void) { return MLFloatSetting(ML_SENSITIVITY_KEY, 2.0f, 0.5f, 6.0f); }
+static inline float MLKeyScale(void) { return MLFloatSetting(ML_KEY_SCALE_KEY, 1.0f, 0.6f, 1.6f); }
+static inline float MLKeyAlpha(void) { return MLFloatSetting(ML_KEY_ALPHA_KEY, 1.0f, 0.2f, 1.0f); }
+
+// The settings page selector: ask, key layer (action), key layer (shooter),
+// native multi-touch, follow the original settings above it.
+static inline NSInteger MLIndexToDefaultMode(NSInteger index) {
+    switch (index) {
+        case 1: return 100 + 4;
+        case 2: return 100 + 5;
+        case 3: return 100 + 3;
+        case 4: return 100 + 0;
+        default: return 0;
+    }
+}
+
+static inline NSInteger MLDefaultModeToIndex(NSInteger stored) {
+    switch (stored) {
+        case 100 + 4: return 1;
+        case 100 + 5: return 2;
+        case 100 + 3: return 3;
+        case 100 + 0: return 4;
+        default: return 0;
+    }
+}
+
+static inline NSInteger MLSessionTouchMode(void) {
+    return [[NSUserDefaults standardUserDefaults] integerForKey:ML_TOUCH_MODE_KEY];
+}
+
+static inline BOOL MLEffectiveAbsoluteTouch(BOOL settingsAbsolute) {
+    NSInteger mode = MLSessionTouchMode();
+    return mode == ML_TOUCH_FOLLOW_SETTINGS ? settingsAbsolute : mode == ML_TOUCH_ABSOLUTE;
+}
+
+static inline BOOL MLNativeTouch(void) {
+    return MLSessionTouchMode() == ML_TOUCH_NATIVE;
+}
+
+static inline BOOL MLKeyLayer(void) {
+    NSInteger mode = MLSessionTouchMode();
+    return mode == ML_TOUCH_KEYS_ACTION || mode == ML_TOUCH_KEYS_SHOOTER;
+}
+
+// The original on-screen controller is only shown in the original trackpad mode
+static inline BOOL MLOnScreenControllerAllowed(BOOL settingsAbsolute) {
+    return !MLEffectiveAbsoluteTouch(settingsAbsolute) && !MLNativeTouch() && !MLKeyLayer();
+}
+
 @interface TemporarySettings : NSObject
 
 @property (nonatomic, retain) Settings * parent;

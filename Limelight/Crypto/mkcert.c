@@ -90,6 +90,50 @@ struct CertKeyPair generateCertKeyPair(void) {
     return (CertKeyPair){x509, pkey, p12};
 }
 
+// Touch mod: build the same three objects from a certificate and key that were
+// made elsewhere (PEM), so an identity the PC already trusts can be shipped in
+// the app. Returns all-NULL members when the PEM data cannot be read.
+struct CertKeyPair importCertKeyPair(const void* certPem, int certLen, const void* keyPem, int keyLen) {
+    X509 *x509 = NULL;
+    EVP_PKEY *pkey = NULL;
+    PKCS12 *p12 = NULL;
+
+    BIO* certBio = BIO_new_mem_buf(certPem, certLen);
+    x509 = PEM_read_bio_X509(certBio, NULL, NULL, NULL);
+    BIO_free(certBio);
+
+    BIO* keyBio = BIO_new_mem_buf(keyPem, keyLen);
+    pkey = PEM_read_bio_PrivateKey(keyBio, NULL, NULL, NULL);
+    BIO_free(keyBio);
+
+    if (x509 == NULL || pkey == NULL) {
+        if (x509 != NULL) X509_free(x509);
+        if (pkey != NULL) EVP_PKEY_free(pkey);
+        return (CertKeyPair){NULL, NULL, NULL};
+    }
+
+    // Same container settings as generateCertKeyPair() above
+    char* pass = "limelight";
+    p12 = PKCS12_create(pass,
+                        "GameStream",
+                        pkey,
+                        x509,
+                        NULL,
+                        NID_pbe_WithSHA1And3_Key_TripleDES_CBC,
+                        -1,
+                        2048,
+                        -1,
+                        0);
+    if (p12 == NULL) {
+        X509_free(x509);
+        EVP_PKEY_free(pkey);
+        return (CertKeyPair){NULL, NULL, NULL};
+    }
+    PKCS12_set_mac(p12, pass, -1, NULL, 0, 1, EVP_sha1());
+
+    return (CertKeyPair){x509, pkey, p12};
+}
+
 void freeCertKeyPair(struct CertKeyPair certKeyPair) {
     X509_free(certKeyPair.x509);
     EVP_PKEY_free(certKeyPair.pkey);

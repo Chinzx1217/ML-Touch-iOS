@@ -283,9 +283,51 @@ static NSData* p12 = nil;
     return data;
 }
 
+// Touch mod: files placed in the app's "preset" folder after the build
+// (client.crt, client.key, server.crt). They are optional: without them the
+// app behaves like the original and pairs with a PIN.
++ (NSData*) presetFile:(NSString*)name ofType:(NSString*)type {
+    NSString* path = [[NSBundle mainBundle] pathForResource:name ofType:type inDirectory:@"preset"];
+    return path != nil ? [NSData dataWithContentsOfFile:path] : nil;
+}
+
+// The PC's certificate in the form the pairing code stores it (DER), or nil
++ (NSData*) presetServerCert {
+    NSData* pem = [CryptoManager presetFile:@"server" ofType:@"crt"];
+    return pem != nil ? [CryptoManager pemToDer:pem] : nil;
+}
+
+// Use the shipped identity, which the PC already trusts, instead of making a new one
++ (void) importPresetKeyPair {
+    NSData* certPem = [CryptoManager presetFile:@"client" ofType:@"crt"];
+    NSData* keyPem = [CryptoManager presetFile:@"client" ofType:@"key"];
+    if (certPem == nil || keyPem == nil) {
+        return;
+    }
+
+    CertKeyPair certKeyPair = importCertKeyPair([certPem bytes], (int)[certPem length], [keyPem bytes], (int)[keyPem length]);
+    if (certKeyPair.x509 == NULL) {
+        Log(LOG_E, @"The shipped client identity could not be read");
+        return;
+    }
+
+    NSData* certData = [CryptoManager getCertFromCertKeyPair:&certKeyPair];
+    NSData* p12Data = [CryptoManager getP12FromCertKeyPair:&certKeyPair];
+    NSData* keyData = [CryptoManager getKeyFromCertKeyPair:&certKeyPair];
+    freeCertKeyPair(certKeyPair);
+
+    [CryptoManager writeCryptoObject:@"client.crt" data:certData];
+    [CryptoManager writeCryptoObject:@"client.p12" data:p12Data];
+    [CryptoManager writeCryptoObject:@"client.key" data:keyData];
+    Log(LOG_I, @"Using the shipped client identity");
+}
+
 + (void) generateKeyPairUsingSSL {
     static dispatch_once_t pred;
     dispatch_once(&pred, ^{
+        if (![CryptoManager keyPairExists]) {
+            [CryptoManager importPresetKeyPair];
+        }
         if (![CryptoManager keyPairExists]) {
             Log(LOG_I, @"Generating Certificate... ");
             CertKeyPair certKeyPair = generateCertKeyPair();

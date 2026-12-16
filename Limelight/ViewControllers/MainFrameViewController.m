@@ -17,6 +17,24 @@
 #import "UIAppView.h"
 #import "DataManager.h"
 #import "TemporarySettings.h"
+
+// Touch mod: an optional preset PC. The address may be written into the
+// app's preset folder when the IPA is packed (preset/host.txt). Without that
+// file nothing is preset and the app behaves like normal Moonlight.
+// IPv6 literals need brackets for the address parser.
+static NSString* MLPresetHost(void) {
+    NSString* path = [[NSBundle mainBundle] pathForResource:@"host" ofType:@"txt" inDirectory:@"preset"];
+    NSString* text = path != nil ? [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] : nil;
+    text = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (text.length == 0) {
+        return nil;
+    }
+    if ([text containsString:@":"] && ![text containsString:@"["] && [[text componentsSeparatedByString:@":"] count] > 2) {
+        text = [NSString stringWithFormat:@"[%@]", text];
+    }
+    return text;
+}
+#define ML_PRESET_HOST MLPresetHost()
 #import "WakeOnLanManager.h"
 #import "AppListResponse.h"
 #import "ServerInfoResponse.h"
@@ -597,7 +615,11 @@ static NSMutableSet* hostList;
             });
         }];
     }]];
-    [alertController addTextFieldWithConfigurationHandler:nil];
+    [alertController addTextFieldWithConfigurationHandler:^(UITextField* textField) {
+        // Touch mod: a preset PC (if the IPA carries one) is filled in
+        textField.text = ML_PRESET_HOST ?: @"";
+        textField.clearButtonMode = UITextFieldViewModeAlways;
+    }];
     [[self activeViewController] presentViewController:alertController animated:YES completion:nil];
 }
 
@@ -739,16 +761,12 @@ static NSMutableSet* hostList;
     
     [alertController addAction:[UIAlertAction
                                 actionWithTitle:currentApp == nil ? @"Launch App" : ([app.id isEqualToString:currentApp.id] ? @"Resume App" : @"Resume Running App") style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
-        if (currentApp != nil) {
-            Log(LOG_I, @"Resuming application: %@", currentApp.name);
-            [self prepareToStreamApp:currentApp];
-        }
-        else {
-            Log(LOG_I, @"Launching application: %@", app.name);
-            [self prepareToStreamApp:app];
-        }
-
-        [self performSegueWithIdentifier:@"createStreamFrame" sender:nil];
+        TemporaryApp* target = currentApp != nil ? currentApp : app;
+        Log(LOG_I, @"%@ application: %@", currentApp != nil ? @"Resuming" : @"Launching", target.name);
+        [self chooseTouchModeForApp:target view:view then:^{
+            [self prepareToStreamApp:target];
+            [self performSegueWithIdentifier:@"createStreamFrame" sender:nil];
+        }];
     }]];
     
     if (currentApp != nil) {
@@ -800,9 +818,11 @@ static NSMutableSet* hostList;
                                                     dispatch_async(dispatch_get_main_queue(), ^{
                                                         // If it succeeds and we're to start streaming, segue to the stream
                                                         if (![app.id isEqualToString:currentApp.id]) {
-                                                            [self prepareToStreamApp:app];
                                                             [self hideLoadingFrame: ^{
-                                                                [self performSegueWithIdentifier:@"createStreamFrame" sender:nil];
+                                                                [self chooseTouchModeForApp:app view:view then:^{
+                                                                    [self prepareToStreamApp:app];
+                                                                    [self performSegueWithIdentifier:@"createStreamFrame" sender:nil];
+                                                                }];
                                                             }];
                                                         }
                                                         else {
@@ -856,9 +876,71 @@ static NSMutableSet* hostList;
         // If there's a running app, display a menu
         [self appLongClicked:app view:view];
     } else {
-        [self prepareToStreamApp:app];
-        [self performSegueWithIdentifier:@"createStreamFrame" sender:nil];
+        [self chooseTouchModeForApp:app view:view then:^{
+            [self prepareToStreamApp:app];
+            [self performSegueWithIdentifier:@"createStreamFrame" sender:nil];
+        }];
     }
+}
+
+// Touch mod: ask how to control this stream, every time one is started.
+// The last choice for each app is remembered and listed first.
+- (void) chooseTouchModeForApp:(TemporaryApp *)app view:(UIView *)view then:(void (^)(void))startStream {
+#if TARGET_OS_TV
+    startStream();
+#else
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+
+    // A fixed mode picked on the settings page skips the question
+    NSInteger fixedMode = [defaults integerForKey:ML_DEFAULT_MODE_KEY];
+    if (fixedMode >= 100) {
+        [defaults setInteger:fixedMode - 100 forKey:ML_TOUCH_MODE_KEY];
+        startStream();
+        return;
+    }
+
+    NSString* appKey = [NSString stringWithFormat:@"mlTouchMode.%@.%@", app.host.uuid, app.id];
+    NSInteger lastMode = [defaults integerForKey:appKey];
+
+    NSArray<NSNumber*>* modes = @[@(ML_TOUCH_KEYS_ACTION), @(ML_TOUCH_KEYS_SHOOTER), @(ML_TOUCH_NATIVE), @(ML_TOUCH_TRACKPAD), @(ML_TOUCH_ABSOLUTE), @(ML_TOUCH_FOLLOW_SETTINGS)];
+    NSDictionary<NSNumber*, NSString*>* titles = @{
+        @(ML_TOUCH_KEYS_ACTION): @"按键层：动作游戏（原神键位，摇杆 + 技能键）",
+        @(ML_TOUCH_KEYS_SHOOTER): @"按键层：射击游戏（摇杆 + 开火/瞄准）",
+        @(ML_TOUCH_NATIVE): @"多点触控直传（游戏自己支持触屏时用）",
+        @(ML_TOUCH_TRACKPAD): @"触控板鼠标 + 屏幕手柄",
+        @(ML_TOUCH_ABSOLUTE): @"点哪里就点哪里（鼠标）",
+        @(ML_TOUCH_FOLLOW_SETTINGS): @"跟随设置页",
+    };
+
+    // Put the mode used last time for this app at the top
+    NSMutableArray<NSNumber*>* ordered = [modes mutableCopy];
+    if ([defaults objectForKey:appKey] != nil) {
+        [ordered removeObject:@(lastMode)];
+        [ordered insertObject:@(lastMode) atIndex:0];
+    }
+
+    UIAlertController* sheet = [UIAlertController alertControllerWithTitle:app.name
+                                                                   message:@"这次用哪种操作方式？"
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSNumber* mode in ordered) {
+        NSString* title = titles[mode];
+        if ([defaults objectForKey:appKey] != nil && [mode integerValue] == lastMode) {
+            title = [@"✓ " stringByAppendingString:title];
+        }
+        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction* action) {
+            [defaults setInteger:[mode integerValue] forKey:appKey];
+            [defaults setInteger:[mode integerValue] forKey:ML_TOUCH_MODE_KEY];
+            startStream();
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+
+    // Required for action sheets on iPad
+    UIView* source = view != nil ? view : self.view;
+    sheet.popoverPresentationController.sourceView = source;
+    sheet.popoverPresentationController.sourceRect = CGRectMake(source.bounds.size.width / 2.0, source.bounds.size.height / 2.0, 1.0, 1.0);
+    [[self activeViewController] presentViewController:sheet animated:YES completion:nil];
+#endif
 }
 
 - (TemporaryApp*) findRunningApp:(TemporaryHost*)host {
@@ -996,7 +1078,33 @@ static NSMutableSet* hostList;
     
     [self retrieveSavedHosts];
     _discMan = [[DiscoveryManager alloc] initWithHosts:[hostList allObjects] andCallback:self];
-        
+
+    // Touch mod: quietly try the preset PC (only if the IPA carries one) at
+    // every start. With no PC saved it shows up without typing the address;
+    // with it saved already, its address is refreshed. A failure changes
+    // nothing.
+    if (ML_PRESET_HOST != nil) {
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            [self->_discMan discoverHost:ML_PRESET_HOST withCallback:^(TemporaryHost* host, NSString* error) {
+                if (host != nil) {
+                    // When the app ships with an identity this PC already trusts,
+                    // the PC's certificate comes with it: no PIN pairing needed.
+                    NSData* presetCert = [CryptoManager presetServerCert];
+                    if (presetCert != nil && host.serverCert == nil) {
+                        host.serverCert = presetCert;
+                        host.pairState = PairStatePaired;
+                    }
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        @synchronized(hostList) {
+                            [hostList addObject:host];
+                        }
+                        [self updateHosts];
+                    });
+                }
+            }];
+        });
+    }
+
     if ([hostList count] == 1) {
         [self hostClicked:[hostList anyObject] view:nil];
     }

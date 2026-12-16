@@ -263,7 +263,135 @@ BOOL isCustomResolution(CGSize res) {
     [self.bitrateSlider addTarget:self action:@selector(bitrateSliderMoved) forControlEvents:UIControlEventValueChanged];
     [self updateBitrateText];
     [self updateResolutionDisplayViewText];
+
+#if !TARGET_OS_TV
+    [self addTouchModSettings];
+#endif
 }
+
+#if !TARGET_OS_TV
+#pragma mark - Touch mod settings
+
+// Touch mod: one tidy block at the end of the settings page. The values live
+// in NSUserDefaults and are saved the moment they change.
+- (void) addTouchModSettings {
+    // Line up with the existing rows and continue below the last one
+    CGFloat x = self.touchModeSelector.frame.origin.x;
+    CGFloat width = self.touchModeSelector.frame.size.width;
+    CGFloat y = 0;
+    UILabel* sampleLabel = nil;
+    for (UIView* view in self.scrollView.subviews) {
+        if ([view isKindOfClass:[UILabel class]] || [view isKindOfClass:[UISegmentedControl class]] || [view isKindOfClass:[UISlider class]]) {
+            y = MAX(y, CGRectGetMaxY(view.frame));
+            if (sampleLabel == nil && [view isKindOfClass:[UILabel class]]) {
+                sampleLabel = (UILabel*)view;
+            }
+        }
+    }
+    y += 28;
+
+    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
+
+    y = [self addTouchModLabel:@"触控操作（ML Touch）" at:y x:x width:width like:sampleLabel tag:0];
+
+    y = [self addTouchModLabel:@"连接时的操作方式" at:y x:x width:width like:sampleLabel tag:0];
+    UISegmentedControl* modeSelector = [[UISegmentedControl alloc] initWithItems:@[@"每次询问", @"按键·动作", @"按键·射击", @"多点触控", @"跟随上方"]];
+    modeSelector.frame = CGRectMake(x, y, width, 29);
+    modeSelector.apportionsSegmentWidthsByContent = YES;
+    modeSelector.selectedSegmentIndex = MLDefaultModeToIndex([defaults integerForKey:ML_DEFAULT_MODE_KEY]);
+    [modeSelector addTarget:self action:@selector(touchModDefaultModeChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.scrollView addSubview:modeSelector];
+    y = CGRectGetMaxY(modeSelector.frame) + 16;
+
+    y = [self addTouchModSliderTitled:@"按键层：视角灵敏度" key:ML_SENSITIVITY_KEY value:MLKeySensitivity() min:0.5 max:6.0 tag:9101 at:y x:x width:width like:sampleLabel];
+    y = [self addTouchModSliderTitled:@"按键层：按键大小" key:ML_KEY_SCALE_KEY value:MLKeyScale() min:0.6 max:1.6 tag:9102 at:y x:x width:width like:sampleLabel];
+    y = [self addTouchModSliderTitled:@"按键层：按键不透明度" key:ML_KEY_ALPHA_KEY value:MLKeyAlpha() min:0.2 max:1.0 tag:9103 at:y x:x width:width like:sampleLabel];
+
+    y = [self addTouchModLabel:@"按键层：空白处点击" at:y x:x width:width like:sampleLabel tag:0];
+    UISegmentedControl* tapSelector = [[UISegmentedControl alloc] initWithItems:@[@"触控板式", @"点哪里就点哪里"]];
+    tapSelector.frame = CGRectMake(x, y, width, 29);
+    tapSelector.selectedSegmentIndex = MLDirectTap() ? 1 : 0;
+    [tapSelector addTarget:self action:@selector(touchModDirectTapChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.scrollView addSubview:tapSelector];
+    y = CGRectGetMaxY(tapSelector.frame) + 16;
+
+    // A momentary selector works as two buttons and matches the rows above
+    y = [self addTouchModLabel:@"按键层：编辑按键位置" at:y x:x width:width like:sampleLabel tag:0];
+    UISegmentedControl* editSelector = [[UISegmentedControl alloc] initWithItems:@[@"动作键位", @"射击键位"]];
+    editSelector.frame = CGRectMake(x, y, width, 29);
+    editSelector.momentary = YES;
+    [editSelector addTarget:self action:@selector(touchModEditLayout:) forControlEvents:UIControlEventValueChanged];
+    [self.scrollView addSubview:editSelector];
+    y = CGRectGetMaxY(editSelector.frame) + 8;
+
+    [self addTouchModLabel:@"按键层中五指同时点屏幕可呼出键盘" at:y x:x width:width like:sampleLabel tag:0];
+}
+
+- (void) touchModDirectTapChanged:(UISegmentedControl*)selector {
+    [[NSUserDefaults standardUserDefaults] setBool:selector.selectedSegmentIndex == 1 forKey:ML_DIRECT_TAP_KEY];
+}
+
+// The editor class lives in MLKeyOverlay.h, which only StreamView.m may import
+// (it holds the implementations), so it is looked up by name here.
+- (void) touchModEditLayout:(UISegmentedControl*)selector {
+    NSInteger layout = selector.selectedSegmentIndex;
+    Class editorClass = NSClassFromString(@"MLKeyLayoutEditorController");
+    if (editorClass == Nil || layout < 0) {
+        return;
+    }
+    UIViewController* editor = [[editorClass alloc] init];
+    [editor setValue:@(layout) forKey:@"layout"];
+    editor.modalPresentationStyle = UIModalPresentationFullScreen;
+
+    // Present from the top-most controller so the editor covers the whole screen
+    UIViewController* presenter = self.view.window.rootViewController != nil ? self.view.window.rootViewController : self;
+    while (presenter.presentedViewController != nil) {
+        presenter = presenter.presentedViewController;
+    }
+    [presenter presentViewController:editor animated:YES completion:nil];
+}
+
+- (CGFloat) addTouchModLabel:(NSString*)text at:(CGFloat)y x:(CGFloat)x width:(CGFloat)width like:(UILabel*)sample tag:(NSInteger)tag {
+    UILabel* label = [[UILabel alloc] initWithFrame:CGRectMake(x, y, width, 21)];
+    label.text = text;
+    label.font = sample != nil ? sample.font : [UIFont systemFontOfSize:17];
+    label.textColor = sample != nil ? sample.textColor : [UIColor whiteColor];
+    label.tag = tag;
+    [self.scrollView addSubview:label];
+    return CGRectGetMaxY(label.frame) + 8;
+}
+
+- (NSString*) touchModTitle:(NSString*)title value:(float)value {
+    return [NSString stringWithFormat:@"%@：%.0f%%", title, value * 100.0f];
+}
+
+- (CGFloat) addTouchModSliderTitled:(NSString*)title key:(NSString*)key value:(float)value min:(float)min max:(float)max tag:(NSInteger)tag at:(CGFloat)y x:(CGFloat)x width:(CGFloat)width like:(UILabel*)sample {
+    // The label above each slider carries the current value as a percentage
+    y =[self addTouchModLabel:[self touchModTitle:title value:value] at:y x:x width:width like:sample tag:tag + 100];
+    UISlider* slider = [[UISlider alloc] initWithFrame:CGRectMake(x, y, width, 31)];
+    slider.minimumValue = min;
+    slider.maximumValue = max;
+    slider.value = value;
+    slider.tag = tag;
+    slider.accessibilityIdentifier = key;
+    slider.accessibilityLabel = title;
+    [slider addTarget:self action:@selector(touchModSliderMoved:) forControlEvents:UIControlEventValueChanged];
+    [self.scrollView addSubview:slider];
+    return CGRectGetMaxY(slider.frame) + 16;
+}
+
+- (void) touchModSliderMoved:(UISlider*)slider {
+    [[NSUserDefaults standardUserDefaults] setFloat:slider.value forKey:slider.accessibilityIdentifier];
+    UILabel* label = (UILabel*)[self.scrollView viewWithTag:slider.tag + 100];
+    if ([label isKindOfClass:[UILabel class]]) {
+        label.text = [self touchModTitle:slider.accessibilityLabel value:slider.value];
+    }
+}
+
+- (void) touchModDefaultModeChanged:(UISegmentedControl*)selector {
+    [[NSUserDefaults standardUserDefaults] setInteger:MLIndexToDefaultMode(selector.selectedSegmentIndex) forKey:ML_DEFAULT_MODE_KEY];
+}
+#endif
 
 - (void) touchModeChanged {
     // Disable on-screen controls in absolute touch mode

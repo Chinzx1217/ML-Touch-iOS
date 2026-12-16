@@ -187,8 +187,8 @@
 #endif
     
     // Only enable scroll and zoom in absolute touch mode
-    if (_settings.absoluteTouchMode) {
-        _scrollView = [[UIScrollView alloc] initWithFrame:self.view.frame];
+    if (MLEffectiveAbsoluteTouch(_settings.absoluteTouchMode)) {
+        _scrollView =[[UIScrollView alloc] initWithFrame:self.view.frame];
 #if !TARGET_OS_TV
         [_scrollView.panGestureRecognizer setMinimumNumberOfTouches:2];
 #endif
@@ -376,7 +376,8 @@
         self->_tipLabel.hidden = YES;
         
         [self->_streamView showOnScreenControls];
-        
+        [self->_streamView showTouchModeStatus];
+
         [self->_controllerSupport connectionEstablished];
         
         if (self->_settings.statsOverlay) {
