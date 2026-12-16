@@ -138,6 +138,16 @@ static inline NSInteger MLPerfItems(void) {
 static inline NSInteger MLGyroMode(void) { return [[NSUserDefaults standardUserDefaults] integerForKey:ML_GYRO_MODE_KEY]; }
 static inline float MLGyroSensitivity(void) { return MLFloatSetting(ML_GYRO_SENS_KEY, 1.0f, 0.2f, 4.0f); }
 
+// Edge handles (side bar = white, see-through keyboard = orange): look and size
+#define ML_HANDLE_LEN_KEY     @"mlHandleLen"      // line length, points
+#define ML_HANDLE_THICK_KEY   @"mlHandleThick"    // line thickness, points
+#define ML_HANDLE_ALPHA_KEY   @"mlHandleAlpha"    // opacity
+#define ML_KB_HANDLE_KEY      @"mlKbHandleOn"     // keyboard handle shown (default on)
+static inline float MLHandleLen(void) { return MLFloatSetting(ML_HANDLE_LEN_KEY, 64, 30, 160); }
+static inline float MLHandleThick(void) { return MLFloatSetting(ML_HANDLE_THICK_KEY, 6, 3, 14); }
+static inline float MLHandleAlpha(void) { return MLFloatSetting(ML_HANDLE_ALPHA_KEY, 0.55f, 0.2f, 1.0f); }
+static inline BOOL MLKbHandleOn(void) { return MLBoolSetting(ML_KB_HANDLE_KEY, YES); }
+
 // Device screen in landscape pixels (iPad mini 2: 2048x1536)
 static inline CGSize MLDeviceStreamSize(void) {
     CGSize native = [UIScreen mainScreen].nativeBounds.size;

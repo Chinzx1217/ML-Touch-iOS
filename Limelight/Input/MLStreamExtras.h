@@ -818,13 +818,24 @@ static NSString* const MLXCustomKeysStore = @"mlCustomKeys";
 // Shift / Ctrl / Alt / Win latch: tap one, then the next key gets it.
 @interface MLXGlassKeyboard : UIView
 @property (nonatomic, copy) void (^closed)(void);
+@property (nonatomic, copy) CGRect (^dockedFrame)(void);   // where it sits when docked at the bottom
+@property (nonatomic, copy) void (^layoutChanged)(void);   // moved, docked or undocked
+@property (nonatomic) BOOL docked;
+- (CGSize)floatingSizeIn:(CGSize)host;
 - (void)releaseAll;
 @end
+
+// Where the keyboard was left when floating: fractions of the free space (absent = docked)
+static NSString* const MLXGlassXStore = @"mlKbX";
+static NSString* const MLXGlassYStore = @"mlKbY";
+#define MLX_KEY_IME_TOGGLE (-100)   // 中/英: a lone Shift tap, which switches Chinese/English in Windows pinyin IMEs
+static const CGFloat MLXGlassBarH = 34;
 
 @implementation MLXGlassKeyboard {
     NSMutableArray<UILabel*>* _keys;
     NSMapTable<UITouch*, UILabel*>* _fingers;
     NSMutableSet<NSNumber*>* _latched;
+    UIView* _bar;
 }
 
 static NSArray* MLXGlassRows(void) {
@@ -834,15 +845,20 @@ static NSArray* MLXGlassRows(void) {
         @[@[@"Tab", @0x09, @1.5], @[@"Q", @0x51, @1], @[@"W", @0x57, @1], @[@"E", @0x45, @1], @[@"R", @0x52, @1], @[@"T", @0x54, @1], @[@"Y", @0x59, @1], @[@"U", @0x55, @1], @[@"I", @0x49, @1], @[@"O", @0x4F, @1], @[@"P", @0x50, @1], @[@"[", @0xDB, @1], @[@"]", @0xDD, @1], @[@"\\", @0xDC, @1]],
         @[@[@"Caps", @0x14, @1.75], @[@"A", @0x41, @1], @[@"S", @0x53, @1], @[@"D", @0x44, @1], @[@"F", @0x46, @1], @[@"G", @0x47, @1], @[@"H", @0x48, @1], @[@"J", @0x4A, @1], @[@"K", @0x4B, @1], @[@"L", @0x4C, @1], @[@";", @0xBA, @1], @[@"'", @0xDE, @1], @[@"Enter", @0x0D, @1.75]],
         @[@[@"Shift", @0xA0, @2.25], @[@"Z", @0x5A, @1], @[@"X", @0x58, @1], @[@"C", @0x43, @1], @[@"V", @0x56, @1], @[@"B", @0x42, @1], @[@"N", @0x4E, @1], @[@"M", @0x4D, @1], @[@",", @0xBC, @1], @[@".", @0xBE, @1], @[@"/", @0xBF, @1], @[@"↑", @0x26, @1], @[@"Del", @0x2E, @1.25]],
-        @[@[@"Ctrl", @0xA2, @1.5], @[@"Win", @0x5B, @1.25], @[@"Alt", @0xA4, @1.25], @[@"空格", @0x20, @5.5], @[@"←", @0x25, @1], @[@"↓", @0x28, @1], @[@"→", @0x27, @1], @[@"收起", @0, @1.5]],
+        @[@[@"Ctrl", @0xA2, @1.5], @[@"Win", @0x5B, @1.25], @[@"Alt", @0xA4, @1.25], @[@"中/英", @(MLX_KEY_IME_TOGGLE), @1.5], @[@"空格", @0x20, @5.0], @[@"←", @0x25, @1], @[@"↓", @0x28, @1], @[@"→", @0x27, @1], @[@"收起", @0, @1.25]],
     ];
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.22];
+        // See-through, but dark enough behind white letters to read on any picture
+        self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.30];
+        self.layer.cornerRadius = 12;
+        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.25].CGColor;
+        self.layer.borderWidth = 1;
         self.multipleTouchEnabled = YES;
+        self.docked = YES;
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
         _keys = [[NSMutableArray alloc] init];
         _latched = [[NSMutableSet alloc] init];
@@ -854,27 +870,155 @@ static NSArray* MLXGlassRows(void) {
                 key.text = item[0];
                 key.tag = [item[1] integerValue];
                 key.textAlignment = NSTextAlignmentCenter;
-                key.textColor = [UIColor colorWithWhite:1.0 alpha:0.92];
-                key.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
-                key.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
+                key.textColor = [UIColor whiteColor];
+                key.shadowColor = [UIColor colorWithWhite:0.0 alpha:0.9];
+                key.shadowOffset = CGSizeMake(0, 1);
+                key.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.28];
+                key.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.5].CGColor;
                 key.layer.borderWidth = 1;
                 key.layer.cornerRadius = 7;
                 key.clipsToBounds = YES;
                 key.adjustsFontSizeToFitWidth = YES;
                 key.minimumScaleFactor = 0.5;
+                if (key.tag == MLX_KEY_IME_TOGGLE) {
+                    key.textColor = [UIColor colorWithRed:1.0 green:0.75 blue:0.30 alpha:1.0];
+                }
                 [_keys addObject:key];
                 [self addSubview:key];
             }
         }
+        [self buildBar];
     }
     return self;
+}
+
+// Top bar: drag it to move the keyboard anywhere; 贴底 puts it back at the bottom, 收起 hides it
+- (void)buildBar {
+    _bar = [[UIView alloc] init];
+    _bar.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.25];
+    [self addSubview:_bar];
+    UILabel* grip = [[UILabel alloc] init];
+    grip.tag = 1;
+    grip.text = @"═══  拖动这里移动键盘  ═══";
+    grip.font = [UIFont boldSystemFontOfSize:12];
+    grip.textAlignment = NSTextAlignmentCenter;
+    grip.textColor = [UIColor whiteColor];
+    grip.shadowColor = [UIColor blackColor];
+    grip.shadowOffset = CGSizeMake(0, 1);
+    grip.adjustsFontSizeToFitWidth = YES;
+    grip.minimumScaleFactor = 0.6;
+    [_bar addSubview:grip];
+    __weak MLXGlassKeyboard* weakSelf = self;
+    MLXButton* dock = [MLXButton buttonTitled:@"⤓ 贴底" tapped:^{ [weakSelf dockAnimated]; }];
+    dock.tag = 2;
+    MLXButton* hide = [MLXButton buttonTitled:@"▾ 收起" tapped:^{
+        MLXGlassKeyboard* strongSelf = weakSelf;
+        [strongSelf releaseAll];
+        if (strongSelf.closed != nil) {
+            strongSelf.closed();
+        }
+    }];
+    hide.tag = 3;
+    for (MLXButton* button in @[dock, hide]) {
+        button.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+        button.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.18];
+        button.layer.cornerRadius = 8;
+        [_bar addSubview:button];
+    }
+    UIPanGestureRecognizer* pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragged:)];
+    pan.maximumNumberOfTouches = 1;
+    [_bar addGestureRecognizer:pan];
+}
+
+- (CGSize)floatingSizeIn:(CGSize)host {
+    // Smaller than docked so it can really be moved around
+    if (host.width > host.height) {
+        return CGSizeMake(round(host.width * 0.72), round(host.height * 0.40));
+    }
+    return CGSizeMake(host.width, round(host.height * 0.30));
+}
+
+- (void)dragged:(UIPanGestureRecognizer*)pan {
+    UIView* host = self.superview;
+    if (host == nil) {
+        return;
+    }
+    if (pan.state == UIGestureRecognizerStateBegan && self.docked) {
+        // Leave the bottom: shrink to the floating size under the finger
+        CGPoint finger = [pan locationInView:host];
+        self.docked = NO;
+        self.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin |
+                                UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
+        CGSize size = [self floatingSizeIn:host.bounds.size];
+        self.frame = CGRectMake(finger.x - size.width / 2, finger.y - MLXGlassBarH / 2, size.width, size.height);
+        [self clampInside];
+        [self setNeedsLayout];
+        [pan setTranslation:CGPointZero inView:host];
+        if (self.layoutChanged != nil) {
+            self.layoutChanged();
+        }
+        return;
+    }
+    CGPoint move = [pan translationInView:host];
+    [pan setTranslation:CGPointZero inView:host];
+    CGRect f = self.frame;
+    f.origin.x += move.x;
+    f.origin.y += move.y;
+    self.frame = f;
+    [self clampInside];
+    if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
+        CGFloat freeW = MAX(1, host.bounds.size.width - self.frame.size.width);
+        CGFloat freeH = MAX(1, host.bounds.size.height - self.frame.size.height);
+        NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+        [d setDouble:self.frame.origin.x / freeW forKey:MLXGlassXStore];
+        [d setDouble:self.frame.origin.y / freeH forKey:MLXGlassYStore];
+        if (self.layoutChanged != nil) {
+            self.layoutChanged();
+        }
+    }
+}
+
+- (void)clampInside {
+    UIView* host = self.superview;
+    if (host == nil) {
+        return;
+    }
+    CGRect f = self.frame;
+    f.origin.x = MAX(0, MIN(host.bounds.size.width - f.size.width, f.origin.x));
+    f.origin.y = MAX(0, MIN(host.bounds.size.height - f.size.height, f.origin.y));
+    self.frame = f;
+}
+
+- (void)dockAnimated {
+    NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+    [d removeObjectForKey:MLXGlassXStore];
+    [d removeObjectForKey:MLXGlassYStore];
+    self.docked = YES;
+    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+    if (self.dockedFrame != nil) {
+        [UIView animateWithDuration:0.2 animations:^{
+            self.frame = self.dockedFrame();
+            [self layoutIfNeeded];
+        }];
+    }
+    [self setNeedsLayout];
+    if (self.layoutChanged != nil) {
+        self.layoutChanged();
+    }
 }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
     NSArray* rows = MLXGlassRows();
     CGFloat pad = 6, gap = 5;
-    CGFloat rowH = (self.bounds.size.height - pad * 2 - gap * (rows.count - 1)) / rows.count;
+    CGFloat bw = self.bounds.size.width;
+    _bar.frame = CGRectMake(0, 0, bw, MLXGlassBarH);
+    [_bar viewWithTag:1].frame = CGRectMake(100, 0, MAX(0, bw - 200), MLXGlassBarH);
+    [_bar viewWithTag:2].frame = CGRectMake(6, 4, 86, MLXGlassBarH - 8);
+    [_bar viewWithTag:3].frame = CGRectMake(bw - 92, 4, 86, MLXGlassBarH - 8);
+    [_bar viewWithTag:2].hidden = self.docked;
+    CGFloat top = MLXGlassBarH;
+    CGFloat rowH = (self.bounds.size.height - top - pad * 2 - gap * (rows.count - 1)) / rows.count;
     NSUInteger index = 0;
     for (NSUInteger r = 0; r < rows.count; r++) {
         NSArray* row = rows[r];
@@ -887,7 +1031,7 @@ static NSArray* MLXGlassRows(void) {
         for (NSArray* item in row) {
             CGFloat w = unitW * [item[2] doubleValue];
             UILabel* key = _keys[index++];
-            key.frame = CGRectMake(x, pad + r * (rowH + gap), w, rowH);
+            key.frame = CGRectMake(x, top + pad + r * (rowH + gap), w, rowH);
             key.font = [UIFont systemFontOfSize:MIN(20, rowH * 0.42)];
             x += w + gap;
         }
@@ -916,7 +1060,7 @@ static NSArray* MLXGlassRows(void) {
 }
 
 - (void)light:(UILabel*)key on:(BOOL)on {
-    key.backgroundColor = on ? [UIColor colorWithRed:0.20 green:0.62 blue:1.00 alpha:0.55] : [UIColor colorWithWhite:1.0 alpha:0.10];
+    key.backgroundColor = on ? [UIColor colorWithRed:0.20 green:0.62 blue:1.00 alpha:0.65] : [UIColor colorWithWhite:0.0 alpha:0.28];
 }
 
 - (void)unlatchAll {
@@ -938,6 +1082,15 @@ static NSArray* MLXGlassRows(void) {
             continue;
         }
         NSInteger vk = key.tag;
+        if (vk == MLX_KEY_IME_TOGGLE) {
+            // Chinese/English like Google Pinyin: the PC's pinyin IME switches on a lone Shift
+            [self light:key on:YES];
+            MLXSendCombo(@[@0xA0]);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [self light:key on:NO];
+            });
+            continue;
+        }
         if (vk == 0) {
             [self releaseAll];
             if (self.closed != nil) {
@@ -1490,6 +1643,8 @@ static NSString* const MLXMotionStateNotification = @"MLXMotionStateNotification
 @property (nonatomic, copy) void (^customKeysSwitched)(BOOL on);
 @property (nonatomic, copy) void (^perfChanged)(void);
 @property (nonatomic, copy) void (^gyroChanged)(void);
+@property (nonatomic, copy) void (^handleLookChanged)(void);
+- (void)applyHandleLook;
 - (void)close;
 - (void)stop;
 @end
@@ -1530,8 +1685,31 @@ static NSString* const MLXHandleYStore = @"mlHandleY";       // centre, fraction
     NSInteger _gyroStartMode;
 }
 
-static const CGFloat MLXHandleTouchW = 34;
-static const CGFloat MLXHandleTouchH = 96;
+// Handle size follows the settings (line length / thickness); the touch area
+// is always a bit larger than the line so it stays easy to catch
+static inline CGFloat MLXHandleTouchWidth(void) { return MAX(34, MLHandleThick() + 28); }
+static inline CGFloat MLXHandleTouchHeight(void) { return MAX(96, MLHandleLen() + 32); }
+
+// Light fill with a dark outline and shadow: easy to see on bright and dark pictures
+static inline void MLXStyleHandleBar(UIView* bar, UIColor* color) {
+    bar.backgroundColor = [color colorWithAlphaComponent:MLHandleAlpha()];
+    bar.layer.borderColor = [UIColor colorWithWhite:0.0 alpha:0.55].CGColor;
+    bar.layer.borderWidth = 1;
+    bar.layer.shadowColor = [UIColor blackColor].CGColor;
+    bar.layer.shadowOpacity = 0.7;
+    bar.layer.shadowRadius = 2.5;
+    bar.layer.shadowOffset = CGSizeZero;
+}
+
+// Lays out the drawn line inside a handle's touch area
+static inline void MLXLayoutHandleBar(UIView* bar, BOOL left) {
+    CGFloat len = MLHandleLen(), thick = MLHandleThick();
+    CGFloat tw = MLXHandleTouchWidth(), th = MLXHandleTouchHeight();
+    // The line sits a little inside the edge, away from iOS's own edge swipe
+    CGFloat x = left ? 9 : tw - 9 - thick;
+    bar.frame = CGRectMake(x, (th - len) / 2, thick, len);
+    bar.layer.cornerRadius = thick / 2;
+}
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
@@ -1549,12 +1727,7 @@ static const CGFloat MLXHandleTouchH = 96;
         _handle.userInteractionEnabled = NO;
         [self addSubview:_handle];
         _handleBar = [[UIView alloc] init];
-        _handleBar.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.55];
-        _handleBar.layer.cornerRadius = 3;
-        _handleBar.layer.shadowColor = [UIColor blackColor].CGColor;
-        _handleBar.layer.shadowOpacity = 0.6;
-        _handleBar.layer.shadowRadius = 2;
-        _handleBar.layer.shadowOffset = CGSizeZero;
+        MLXStyleHandleBar(_handleBar, [UIColor whiteColor]);
         [_handle addSubview:_handleBar];
 
         _panel = [[UIView alloc] init];
@@ -1579,9 +1752,10 @@ static const CGFloat MLXHandleTouchH = 96;
 
 - (CGRect)handleRect {
     CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
-    CGFloat cy = MAX(MLXHandleTouchH / 2, MIN(h - MLXHandleTouchH / 2, _handleY * h));
-    CGFloat x = _left ? 0 : w - MLXHandleTouchW;
-    return CGRectMake(x, cy - MLXHandleTouchH / 2, MLXHandleTouchW, MLXHandleTouchH);
+    CGFloat tw = MLXHandleTouchWidth(), th = MLXHandleTouchHeight();
+    CGFloat cy = MAX(th / 2, MIN(h - th / 2, _handleY * h));
+    CGFloat x = _left ? 0 : w - tw;
+    return CGRectMake(x, cy - th / 2, tw, th);
 }
 
 - (CGRect)panelRectOpen:(BOOL)open {
@@ -1600,9 +1774,7 @@ static const CGFloat MLXHandleTouchH = 96;
     if (!_moving) {
         _handle.frame = [self handleRect];
     }
-    // The visible line sits a little inside the edge, away from iOS's own edge swipe
-    CGFloat bx = _left ? 9 : MLXHandleTouchW - 9 - 6;
-    _handleBar.frame = CGRectMake(bx, (MLXHandleTouchH - 64) / 2, 6, 64);
+    MLXLayoutHandleBar(_handleBar, _left);
     _panel.frame = [self panelRectOpen:_open];
     _scroll.frame = _panel.bounds;
     if (_scroll.subviews.count == 0 || fabs(_scroll.contentSize.width - _panel.bounds.size.width) > 1) {
@@ -1705,7 +1877,8 @@ static const CGFloat MLXHandleTouchH = 96;
     gyro.chosen = MLGyroMode() != 0;
     MLXButton* perf = [MLXButton buttonTitled:@"▤\n性能显示" tapped:^{ [weakSelf showPerfPage]; }];
     perf.chosen = MLPerfOn();
-    y = [self addTiles:@[keyboard, win, _altTab, more, picture, custom, gyro, perf] y:y height:72];
+    MLXButton* handles = [MLXButton buttonTitled:@"⚙\n把手" tapped:^{ [weakSelf showHandlePage]; }];
+    y = [self addTiles:@[keyboard, win, _altTab, more, picture, custom, gyro, perf, handles] y:y height:72];
 
     [self addLabel:@"键盘：长按 = 透明键盘 · 自定义按键：长按 = 编辑" y:y size:11 bold:NO alpha:0.45];
     y += 26;
@@ -2037,6 +2210,97 @@ static const CGFloat MLXHandleTouchH = 96;
     }
 }
 
+#pragma mark Handle page
+
+- (void)applyHandleLook {
+    MLXStyleHandleBar(_handleBar, [UIColor whiteColor]);
+    if (!_moving) {
+        _handle.frame = [self handleRect];
+    }
+    MLXLayoutHandleBar(_handleBar, _left);
+}
+
+- (UISlider*)addHandleSlider:(NSString*)title key:(NSString*)key value:(float)value min:(float)min max:(float)max
+                      format:(NSString*)format y:(CGFloat*)y {
+    CGFloat pw = _panel.bounds.size.width;
+    UILabel* label = [self addLabel:[NSString stringWithFormat:format, title, value] y:*y size:13 bold:NO alpha:0.6];
+    *y += 26;
+    UISlider* slider = [[UISlider alloc] initWithFrame:CGRectMake(18, *y, pw - 36, 30)];
+    slider.minimumValue = min;
+    slider.maximumValue = max;
+    slider.value = value;
+    slider.minimumTrackTintColor = MLXAccent();
+    slider.accessibilityIdentifier = key;
+    objc_setAssociatedObject(slider, "mlxLabel", label, OBJC_ASSOCIATION_ASSIGN);
+    objc_setAssociatedObject(slider, "mlxTitle", title, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(slider, "mlxFormat", format, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [slider addTarget:self action:@selector(handleSliderMoved:) forControlEvents:UIControlEventValueChanged];
+    [_scroll addSubview:slider];
+    *y += 42;
+    return slider;
+}
+
+- (void)showHandlePage {
+    [self clearPage];
+    [self addBackButton];
+    __weak MLXSideBar* weakSelf = self;
+    CGFloat pw = _panel.bounds.size.width;
+    CGFloat half = (pw - 38) / 2;
+    [self addLabel:@"把手（白色 = 侧边栏，橙色 = 透明键盘）" y:60 size:15 bold:YES alpha:1.0];
+    CGFloat y = 96;
+    [self addHandleSlider:@"长度" key:ML_HANDLE_LEN_KEY value:MLHandleLen() min:30 max:160 format:@"%@：%.0f" y:&y];
+    [self addHandleSlider:@"厚度" key:ML_HANDLE_THICK_KEY value:MLHandleThick() min:3 max:14 format:@"%@：%.0f" y:&y];
+    [self addHandleSlider:@"不透明度" key:ML_HANDLE_ALPHA_KEY value:MLHandleAlpha() * 100 min:20 max:100 format:@"%@：%.0f%%" y:&y];
+
+    [self addLabel:@"橙色键盘把手" y:y size:13 bold:NO alpha:0.6];
+    y += 24;
+    BOOL on = MLKbHandleOn();
+    MLXButton* show = [MLXButton buttonTitled:@"显示" tapped:^{ [weakSelf setKbHandle:YES]; }];
+    MLXButton* hide = [MLXButton buttonTitled:@"不显示" tapped:^{ [weakSelf setKbHandle:NO]; }];
+    show.titleLabel.font = hide.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    show.chosen = on;
+    hide.chosen = !on;
+    show.frame = CGRectMake(14, y, half, 40);
+    hide.frame = CGRectMake(24 + half, y, half, 40);
+    [_scroll addSubview:show];
+    [_scroll addSubview:hide];
+    y += 54;
+
+    UILabel* note = [self addLabel:@"" y:y size:11 bold:NO alpha:0.5];
+    note.numberOfLines = 0;
+    note.text = @"两个把手用法一样：往屏幕里面滑 = 打开 / 收起，点一下不会触发；长按可以拖到任何高度，也能拖到另一边。\n"
+                @"透明键盘：拖顶上的横条可以移到任何位置，「贴底」放回下面，「收起」或橙色把手可以快速隐藏。";
+    CGSize fit = [note sizeThatFits:CGSizeMake(pw - 36, CGFLOAT_MAX)];
+    note.frame = CGRectMake(18, y, pw - 36, ceil(fit.height));
+    y += ceil(fit.height) + 16;
+    _scroll.contentSize = CGSizeMake(pw, y);
+    [_scroll setContentOffset:CGPointZero animated:NO];
+}
+
+- (void)handleSliderMoved:(UISlider*)slider {
+    NSString* key = slider.accessibilityIdentifier;
+    float value = roundf(slider.value);
+    float stored = [key isEqualToString:ML_HANDLE_ALPHA_KEY] ? value / 100.0f : value;
+    [[NSUserDefaults standardUserDefaults] setFloat:stored forKey:key];
+    UILabel* label = objc_getAssociatedObject(slider, "mlxLabel");
+    label.text = [NSString stringWithFormat:objc_getAssociatedObject(slider, "mlxFormat"),
+                  objc_getAssociatedObject(slider, "mlxTitle"), value];
+    [self applyHandleLook];
+    if (self.handleLookChanged != nil) {
+        self.handleLookChanged();
+    }
+}
+
+- (void)setKbHandle:(BOOL)on {
+    [[NSUserDefaults standardUserDefaults] setBool:on forKey:ML_KB_HANDLE_KEY];
+    if (self.handleLookChanged != nil) {
+        self.handleLookChanged();
+    }
+    CGPoint offset = _scroll.contentOffset;
+    [self showHandlePage];
+    _scroll.contentOffset = offset;
+}
+
 #pragma mark Performance page
 
 - (void)showPerfPage {
@@ -2291,7 +2555,7 @@ static const CGFloat MLXHandleTouchH = 96;
         [d setInteger:_left ? 1 : 0 forKey:MLXHandleSideStore];
         [d setDouble:_handleY forKey:MLXHandleYStore];
         [UIView animateWithDuration:0.2 animations:^{
-            self->_handleBar.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.55];
+            MLXStyleHandleBar(self->_handleBar, [UIColor whiteColor]);
             self->_handle.transform = CGAffineTransformIdentity;
             self->_handle.frame = [self handleRect];
             [self setNeedsLayout];
@@ -2311,6 +2575,165 @@ static const CGFloat MLXHandleTouchH = 96;
 
 - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
     [self fingerDone:[[touches anyObject] locationInView:self]];
+}
+
+@end
+
+#pragma mark - Keyboard handle (orange)
+
+// Second edge handle, orange so it is never mistaken for the side bar's white
+// one. Same gestures: swipe inwards = show / hide the see-through keyboard,
+// a tap does nothing, long-press = drag it anywhere along either edge.
+@interface MLXKbHandle : UIView
+@property (nonatomic, copy) void (^toggled)(void);
+- (void)applyLook;
+- (void)stop;
+@end
+
+static NSString* const MLXKbHandleSideStore = @"mlKbHandleSide";
+static NSString* const MLXKbHandleYStore = @"mlKbHandleY";
+
+@implementation MLXKbHandle {
+    UIView* _handle;
+    UIView* _bar;
+    UILabel* _icon;
+    BOOL _left;
+    CGFloat _y;
+    CGPoint _start;
+    BOOL _moving, _swiped;
+    NSTimer* _holdTimer;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+        self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        self.multipleTouchEnabled = NO;
+        NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+        // First time: same edge as the side bar's handle, lower down
+        _left = [d objectForKey:MLXKbHandleSideStore] != nil ? [d integerForKey:MLXKbHandleSideStore] == 1
+                                                              : [d integerForKey:MLXHandleSideStore] == 1;
+        _y = [d objectForKey:MLXKbHandleYStore] != nil ? [d doubleForKey:MLXKbHandleYStore] : 0.78;
+        _handle = [[UIView alloc] init];
+        _handle.userInteractionEnabled = NO;
+        [self addSubview:_handle];
+        _bar = [[UIView alloc] init];
+        [_handle addSubview:_bar];
+        // A small keyboard mark next to the line says what this handle is for
+        _icon = [[UILabel alloc] init];
+        _icon.text = @"⌨";
+        _icon.font = [UIFont systemFontOfSize:13];
+        _icon.textAlignment = NSTextAlignmentCenter;
+        _icon.textColor = [UIColor colorWithRed:1.0 green:0.62 blue:0.04 alpha:1.0];
+        _icon.shadowColor = [UIColor blackColor];
+        _icon.shadowOffset = CGSizeMake(0, 1);
+        [_handle addSubview:_icon];
+        [self applyLook];
+    }
+    return self;
+}
+
+- (CGRect)handleRect {
+    CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
+    CGFloat tw = MLXHandleTouchWidth(), th = MLXHandleTouchHeight() + 18;
+    CGFloat cy = MAX(th / 2, MIN(h - th / 2, _y * h));
+    return CGRectMake(_left ? 0 : w - tw, cy - th / 2, tw, th);
+}
+
+- (void)applyLook {
+    MLXStyleHandleBar(_bar, [UIColor colorWithRed:1.0 green:0.62 blue:0.04 alpha:1.0]);
+    _icon.alpha = MAX(0.6, MLHandleAlpha());
+    [self setNeedsLayout];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (!_moving) {
+        _handle.transform = CGAffineTransformIdentity;
+        _handle.frame = [self handleRect];
+    }
+    MLXLayoutHandleBar(_bar, _left);
+    CGRect f = _bar.frame;
+    f.origin.y += 9;
+    _bar.frame = f;
+    _icon.frame = CGRectMake(CGRectGetMidX(_bar.frame) - 10, CGRectGetMinY(_bar.frame) - 19, 20, 16);
+}
+
+- (UIView*)hitTest:(CGPoint)point withEvent:(UIEvent*)event {
+    if (self.hidden) {
+        return nil;
+    }
+    return CGRectContainsPoint(_handle.frame, point) ? self : nil;
+}
+
+- (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    _start = [[touches anyObject] locationInView:self];
+    _swiped = NO;
+    _moving = NO;
+    [_holdTimer invalidate];
+    _holdTimer = [NSTimer scheduledTimerWithTimeInterval:0.45 target:self selector:@selector(startMoving) userInfo:nil repeats:NO];
+}
+
+- (void)startMoving {
+    _holdTimer = nil;
+    _moving = YES;
+    [UIView animateWithDuration:0.15 animations:^{
+        self->_handle.transform = CGAffineTransformMakeScale(1.25, 1.25);
+    }];
+}
+
+- (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    CGPoint p = [[touches anyObject] locationInView:self];
+    CGFloat dx = p.x - _start.x, dy = p.y - _start.y;
+    if (_moving) {
+        _handle.center = p;
+        return;
+    }
+    if (hypot(dx, dy) > 10) {
+        [_holdTimer invalidate];
+        _holdTimer = nil;
+    }
+    CGFloat inward = _left ? dx : -dx;
+    if (!_swiped && inward > 28 && fabs(dy) < inward * 1.2) {
+        _swiped = YES;
+        if (self.toggled != nil) {
+            self.toggled();
+        }
+    }
+}
+
+- (void)fingerDone:(CGPoint)p {
+    [_holdTimer invalidate];
+    _holdTimer = nil;
+    if (!_moving) {
+        return;
+    }
+    _moving = NO;
+    _left = p.x < self.bounds.size.width / 2;
+    _y = MAX(0.05, MIN(0.95, p.y / MAX(self.bounds.size.height, 1)));
+    NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+    [d setInteger:_left ? 1 : 0 forKey:MLXKbHandleSideStore];
+    [d setDouble:_y forKey:MLXKbHandleYStore];
+    [UIView animateWithDuration:0.2 animations:^{
+        self->_handle.transform = CGAffineTransformIdentity;
+        self->_handle.frame = [self handleRect];
+        [self setNeedsLayout];
+        [self layoutIfNeeded];
+    }];
+}
+
+- (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    [self fingerDone:[[touches anyObject] locationInView:self]];
+}
+
+- (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    [self fingerDone:[[touches anyObject] locationInView:self]];
+}
+
+- (void)stop {
+    [_holdTimer invalidate];
+    _holdTimer = nil;
 }
 
 @end

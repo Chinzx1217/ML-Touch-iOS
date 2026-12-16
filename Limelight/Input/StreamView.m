@@ -65,6 +65,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     CGRect mlSystemKeyboardFrame;
     MLXPerfOverlay* perfOverlay;
     MLXGyro* gyro;
+    MLXKbHandle* kbHandle;
 #endif
 
     id<UserInteractionDelegate> interactionDelegate;
@@ -248,6 +249,29 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
                 [strongSelf->perfOverlay refreshSettings];
             }
         };
+        sideBar.handleLookChanged = ^{
+            StreamView* strongSelf = weakSelf;
+            if (strongSelf != nil) {
+                [strongSelf->kbHandle applyLook];
+                strongSelf->kbHandle.hidden = !MLKbHandleOn();
+            }
+        };
+
+        // Orange handle: swipe in to show / hide the see-through keyboard
+        kbHandle = [[MLXKbHandle alloc] initWithFrame:self.bounds];
+        kbHandle.hidden = !MLKbHandleOn();
+        kbHandle.toggled = ^{
+            StreamView* strongSelf = weakSelf;
+            if (strongSelf == nil) {
+                return;
+            }
+            if (strongSelf->glassKeyboard.superview != nil) {
+                [strongSelf mlHideGlassKeyboard];
+            }
+            else {
+                [strongSelf mlShowGlassKeyboard:YES];
+            }
+        };
         sideBar.gyroChanged = ^{
             StreamView* strongSelf = weakSelf;
             if (strongSelf != nil) {
@@ -292,7 +316,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         [perfOverlay refreshSettings];
         [perfOverlay setNeedsLayout];
     }
-    for (UIView* view in @[customKeys ?: [NSNull null], sideBar ?: [NSNull null]]) {
+    for (UIView* view in @[customKeys ?: [NSNull null], kbHandle ?: [NSNull null], sideBar ?: [NSNull null]]) {
         if (![view isKindOfClass:[UIView class]]) {
             continue;
         }
@@ -315,6 +339,8 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         [perfOverlay stop];
         [perfOverlay removeFromSuperview];
         [gyro stop];
+        [kbHandle stop];
+        [kbHandle removeFromSuperview];
         mlxPadFlags = 0;
         mlxPadLT = mlxPadRT = 0;
         if (mlxPadArrived) {
@@ -356,7 +382,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         CGRect local = [host convertRect:mlSystemKeyboardFrame fromView:nil];
         cover = MAX(0, CGRectGetMaxY(host.bounds) - CGRectGetMinY(local));
     }
-    if (glassKeyboard != nil && glassKeyboard.superview != nil && !glassKeyboard.hidden) {
+    if (glassKeyboard != nil && glassKeyboard.superview != nil && !glassKeyboard.hidden && glassKeyboard.docked) {
         cover = MAX(cover, glassKeyboard.frame.size.height);
     }
     return cover;
@@ -426,6 +452,12 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         glassKeyboard.closed = ^{
             [weakSelf mlHideGlassKeyboard];
         };
+        glassKeyboard.dockedFrame = ^CGRect {
+            return [weakSelf mlGlassDockedFrame];
+        };
+        glassKeyboard.layoutChanged = ^{
+            [weakSelf mlAvoidKeyboardAnimated:YES duration:0.2 curve:UIViewAnimationCurveEaseOut];
+        };
     }
     if (glassKeyboard.superview != nil) {
         return;
@@ -434,22 +466,54 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         [self mlToggleKeyboard];
     }
     CGFloat w = host.bounds.size.width, h = host.bounds.size.height;
-    CGFloat kh = w > h ? h * 0.42 : h * 0.30;
-    // Above the system key row when that is showing
+    [host addSubview:glassKeyboard];
+    [host bringSubviewToFront:glassKeyboard];
+    // The handles stay on top so the keyboard can always be hidden again
+    if (kbHandle != nil) {
+        [host bringSubviewToFront:kbHandle];
+    }
+    if (sideBar != nil) {
+        [host bringSubviewToFront:sideBar];
+    }
+    glassKeyboard.alpha = 1;
+    NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+    if ([d objectForKey:@"mlKbX"] != nil && [d objectForKey:@"mlKbY"] != nil) {
+        // Where it was left last time, faded in
+        CGSize size = [glassKeyboard floatingSizeIn:host.bounds.size];
+        CGFloat fx = MAX(0, MIN(1, [d doubleForKey:@"mlKbX"])), fy = MAX(0, MIN(1, [d doubleForKey:@"mlKbY"]));
+        glassKeyboard.docked = NO;
+        glassKeyboard.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin |
+                                         UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
+        glassKeyboard.frame = CGRectMake(fx * (w - size.width), fy * (h - size.height), size.width, size.height);
+        glassKeyboard.alpha = 0;
+        [UIView animateWithDuration:0.2 animations:^{
+            self->glassKeyboard.alpha = 1;
+        }];
+        return;
+    }
+    glassKeyboard.docked = YES;
+    glassKeyboard.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+    CGRect docked = [self mlGlassDockedFrame];
+    glassKeyboard.frame = CGRectOffset(docked, 0, h - docked.origin.y);
+    [UIView animateWithDuration:0.25 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+        self->glassKeyboard.frame = docked;
+    } completion:nil];
+    [self mlAvoidKeyboardAnimated:YES duration:0.25 curve:UIViewAnimationCurveEaseOut];
+}
+
+// Docked at the bottom, above the system key row when that is showing
+- (CGRect)mlGlassDockedFrame {
+    UIView* host = [self.mlControl mlOverlayHost];
+    if (host == nil) {
+        return CGRectZero;
+    }
+    CGFloat w = host.bounds.size.width, h = host.bounds.size.height;
+    CGFloat kh = (w > h ? h * 0.42 : h * 0.30) + 34;
     CGFloat bottom = h;
     if (!CGRectIsEmpty(mlSystemKeyboardFrame)) {
         bottom = MIN(h, CGRectGetMinY([host convertRect:mlSystemKeyboardFrame fromView:nil]));
     }
-    glassKeyboard.frame = CGRectMake(0, h, w, kh);
-    [host addSubview:glassKeyboard];
-    [host bringSubviewToFront:glassKeyboard];
-    if (sideBar != nil) {
-        [host bringSubviewToFront:sideBar];
-    }
-    [UIView animateWithDuration:0.25 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
-        self->glassKeyboard.frame = CGRectMake(0, bottom - kh, w, kh);
-    } completion:nil];
-    [self mlAvoidKeyboardAnimated:YES duration:0.25 curve:UIViewAnimationCurveEaseOut];
+    return CGRectMake(0, bottom - kh, w, kh);
 }
 
 - (void)mlHideGlassKeyboard {
@@ -459,12 +523,19 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     [glassKeyboard releaseAll];
     UIView* host = glassKeyboard.superview;
     MLXGlassKeyboard* keyboard = glassKeyboard;
-    [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
-        CGRect f = keyboard.frame;
-        f.origin.y = host.bounds.size.height;
-        keyboard.frame = f;
+    BOOL docked = keyboard.docked;
+    [UIView animateWithDuration:0.2 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+        if (docked) {
+            CGRect f = keyboard.frame;
+            f.origin.y = host.bounds.size.height;
+            keyboard.frame = f;
+        }
+        else {
+            keyboard.alpha = 0;   // a floating one just fades where it is
+        }
     } completion:^(BOOL finished) {
         [keyboard removeFromSuperview];
+        keyboard.alpha = 1;
         [self mlAvoidKeyboardAnimated:YES duration:0.2 curve:UIViewAnimationCurveEaseOut];
     }];
     if (isInputingText) {

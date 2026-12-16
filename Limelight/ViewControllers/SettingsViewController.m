@@ -329,6 +329,10 @@ BOOL isCustomResolution(CGSize res) {
 
     y = [self addTouchModSwitchTitled:@"侧边栏（屏幕边上的小把手，向内滑出；长按把手可移动）" key:ML_EDGE_PANEL_KEY on:MLEdgePanelOn() at:y x:x width:width like:sampleLabel];
     y = [self addTouchModSwitchTitled:@"自定义屏幕按键（在侧边栏里长按「自定义按键」编辑）" key:ML_CUSTOM_KEYS_KEY on:MLCustomKeysOn() at:y x:x width:width like:sampleLabel];
+    y = [self addTouchModSwitchTitled:@"橙色键盘把手（往里滑 = 打开 / 收起透明键盘）" key:ML_KB_HANDLE_KEY on:MLKbHandleOn() at:y x:x width:width like:sampleLabel];
+    y = [self addTouchModSliderTitled:@"把手：长度" key:ML_HANDLE_LEN_KEY value:MLHandleLen() min:30 max:160 tag:9104 at:y x:x width:width like:sampleLabel];
+    y = [self addTouchModSliderTitled:@"把手：厚度" key:ML_HANDLE_THICK_KEY value:MLHandleThick() min:3 max:14 tag:9105 at:y x:x width:width like:sampleLabel];
+    y = [self addTouchModSliderTitled:@"把手：不透明度" key:ML_HANDLE_ALPHA_KEY value:MLHandleAlpha() min:0.2 max:1.0 tag:9106 at:y x:x width:width like:sampleLabel];
 
     y = [self addTouchModLabel:@"串流分辨率" at:y x:x width:width like:sampleLabel tag:0];
     UISegmentedControl* follow = [[UISegmentedControl alloc] initWithItems:@[@"按上面的设置", @"跟随本机屏幕", @"跟随电脑 1920×1080"]];
@@ -419,6 +423,10 @@ BOOL isCustomResolution(CGSize res) {
 }
 
 - (NSString*) touchModTitle:(NSString*)title value:(float)value {
+    // Handle length and thickness are sizes, not percentages
+    if ([title hasPrefix:@"把手："] && ![title hasSuffix:@"不透明度"]) {
+        return [NSString stringWithFormat:@"%@：%.0f", title, value];
+    }
     return [NSString stringWithFormat:@"%@：%.0f%%", title, value * 100.0f];
 }
 
