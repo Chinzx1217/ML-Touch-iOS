@@ -837,6 +837,7 @@ static const CGFloat MLXGlassBarH = 34;
     NSMutableSet<NSNumber*>* _latched;
     UIView* _bar;
     CFTimeInterval _imeDown;
+    NSMutableArray<NSNumber*>* _sentMods;   // latched modifiers really held on the PC right now
 }
 
 static NSArray* MLXGlassRows(void) {
@@ -1064,10 +1065,31 @@ static NSArray* MLXGlassRows(void) {
     key.backgroundColor = on ? [UIColor colorWithRed:0.20 green:0.62 blue:1.00 alpha:0.65] : [UIColor colorWithWhite:0.0 alpha:0.28];
 }
 
-- (void)unlatchAll {
+// Latched modifiers are only sent while a real key is down, so nothing is
+// left held on the PC while the keyboard waits (or after it is closed)
+- (void)pressLatched {
+    if (_sentMods == nil) {
+        _sentMods = [[NSMutableArray alloc] init];
+    }
+    char mods = 0;
     for (NSNumber* vk in _latched) {
+        if (![_sentMods containsObject:vk]) {
+            mods |= MLXModifierFor([vk integerValue]);
+            MLXSendKey([vk integerValue], YES, mods);
+            [_sentMods addObject:vk];
+        }
+    }
+}
+
+- (void)releaseSentMods {
+    for (NSNumber* vk in [_sentMods reverseObjectEnumerator]) {
         MLXSendKey([vk integerValue], NO, 0);
     }
+    [_sentMods removeAllObjects];
+}
+
+- (void)unlatchAll {
+    [self releaseSentMods];
     [_latched removeAllObjects];
     for (UILabel* key in _keys) {
         if ([self isModifier:key.tag]) {
@@ -1098,21 +1120,20 @@ static NSArray* MLXGlassRows(void) {
             return;
         }
         if ([self isModifier:vk]) {
-            // Latch on, or off again with a second tap
+            // Latch on, or off again with a second tap (kept on the iPad only)
             if ([_latched containsObject:@(vk)]) {
                 [_latched removeObject:@(vk)];
-                MLXSendKey(vk, NO, [self latchedModifiers]);
                 [self light:key on:NO];
             }
             else {
                 [_latched addObject:@(vk)];
-                MLXSendKey(vk, YES, [self latchedModifiers]);
                 [self light:key on:YES];
             }
             continue;
         }
         [_fingers setObject:key forKey:touch];
         [self light:key on:YES];
+        [self pressLatched];
         MLXSendKey(vk, YES, [self latchedModifiers]);
     }
 }
@@ -1188,6 +1209,8 @@ static NSArray<NSArray*>* MLXKeyRowItems(void) {
 }
 
 @interface MLXKeyRow : UIView
+- (BOOL)hasLatched;
+- (void)sendWithLatched:(NSInteger)vk;
 @property (nonatomic, copy) void (^closeKeyboard)(void);
 @property (nonatomic, copy) void (^editRow)(void);
 - (void)rebuild;
@@ -1260,28 +1283,39 @@ static NSArray<NSArray*>* MLXKeyRowItems(void) {
     _scroll.frame = self.bounds;
 }
 
-// Modifiers stay down until tapped again (to build shortcuts), others are a tap
+// Modifiers latch for the next key (from this row or the system keyboard);
+// they are only pressed on the PC together with that key, never left held
 - (void)keyTapped:(NSInteger)vk button:(MLXButton*)button {
     if (MLXModifierFor(vk) != 0) {
         if ([_held containsObject:@(vk)]) {
             [_held removeObject:@(vk)];
-            MLXSendKey(vk, NO, 0);
             button.chosen = NO;
         }
         else {
             [_held addObject:@(vk)];
-            MLXSendKey(vk, YES, MLXModifierFor(vk));
             button.chosen = YES;
         }
         return;
     }
-    MLXSendCombo(@[@(vk)]);
+    [self sendWithLatched:vk];
+}
+
+- (BOOL)hasLatched {
+    return _held.count > 0;
+}
+
+- (void)sendWithLatched:(NSInteger)vk {
+    NSMutableArray* keys = [[NSMutableArray alloc] init];
+    for (NSNumber* mod in _held) {
+        [keys addObject:mod];
+    }
+    [keys addObject:@(vk)];
+    MLXSendCombo(keys);
+    [self releaseAll];   // one shot
 }
 
 - (void)releaseAll {
-    for (NSNumber* vk in _held) {
-        MLXSendKey([vk integerValue], NO, 0);
-    }
+    // Nothing is held on the PC (see keyTapped:): just clear the lit buttons
     [_held removeAllObjects];
     for (UIView* view in _scroll.subviews) {
         if ([view isKindOfClass:[MLXButton class]] && ((MLXButton*)view).chosen) {

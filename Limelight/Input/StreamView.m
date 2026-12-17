@@ -293,6 +293,8 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(mlKeyboardWillChange:)
                                                  name:UIKeyboardWillChangeFrameNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(mlReleaseAllKeys)
+                                                 name:UIApplicationWillResignActiveNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(mlKeyboardWillHide:)
                                                  name:UIKeyboardWillHideNotification object:nil];
 
@@ -352,6 +354,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         [glassKeyboard removeFromSuperview];
         [[NSNotificationCenter defaultCenter] removeObserver:self name:UIKeyboardWillChangeFrameNotification object:nil];
         [[NSNotificationCenter defaultCenter] removeObserver:self name:UIKeyboardWillHideNotification object:nil];
+        [[NSNotificationCenter defaultCenter] removeObserver:self name:UIApplicationWillResignActiveNotification object:nil];
     }
 }
 
@@ -435,9 +438,18 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 
 - (void)mlKeyboardWillHide:(NSNotification*)note {
     mlSystemKeyboardFrame = CGRectZero;
+    [keyRow releaseAll];
     double duration = [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
     NSInteger curve = [note.userInfo[UIKeyboardAnimationCurveUserInfoKey] integerValue];
     [self mlAvoidKeyboardAnimated:YES duration:duration curve:curve];
+}
+
+// Every key held by the touch mod's own keyboards and keys goes up on the PC
+- (void)mlReleaseAllKeys {
+    [glassKeyboard releaseAll];
+    [customKeys releaseAll];
+    [keyRow releaseAll];
+    [keyOverlay releaseAll];
 }
 
 // fromBar = opened on purpose (long press in the side bar)
@@ -996,6 +1008,9 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         Log(LOG_D, @"Closing the keyboard");
         [keyInputField resignFirstResponder];
         isInputingText = false;
+#if !TARGET_OS_TV
+        [keyRow releaseAll];
+#endif
     } else {
         Log(LOG_D, @"Opening the keyboard");
         // Prepare the textbox used to capture keyboard events.
@@ -1486,6 +1501,16 @@ static dispatch_queue_t MLTypingQueue(void) {
         return;
     }
     NSString* inputText = textField.text;
+#if !TARGET_OS_TV
+    if (keyRow != nil && [keyRow hasLatched] && [inputText length] == 2) {
+        struct KeyEvent event = [KeyboardSupport translateKeyEvent:[inputText characterAtIndex:1] withModifierFlags:0];
+        if (event.keycode != 0) {
+            [keyRow sendWithLatched:event.keycode];
+            textField.text = @"0";
+            return;
+        }
+    }
+#endif
     dispatch_async(MLTypingQueue(), ^{
         // If the text became empty, we know the user pressed the backspace key.
         if ([inputText isEqual:@""]) {
