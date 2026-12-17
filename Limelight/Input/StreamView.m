@@ -1449,11 +1449,24 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     }
 }
 
+// Touch mod: everything typed on the system keyboard goes out one after the
+// other, in order (a shared concurrent queue could reorder letters)
+static dispatch_queue_t MLTypingQueue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("ML typing", DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
+}
+
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
     // This method is called when the "Return" key is pressed.
-    LiSendKeyboardEvent(0x0d, KEY_ACTION_DOWN, 0);
-    usleep(50 * 1000);
-    LiSendKeyboardEvent(0x0d, KEY_ACTION_UP, 0);
+    dispatch_async(MLTypingQueue(), ^{
+        LiSendKeyboardEvent(0x0d, KEY_ACTION_DOWN, 0);
+        usleep(30 * 1000);
+        LiSendKeyboardEvent(0x0d, KEY_ACTION_UP, 0);
+    });
     return NO;
 }
 
@@ -1473,34 +1486,22 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         return;
     }
     NSString* inputText = textField.text;
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+    dispatch_async(MLTypingQueue(), ^{
         // If the text became empty, we know the user pressed the backspace key.
         if ([inputText isEqual:@""]) {
             LiSendKeyboardEvent(0x08, KEY_ACTION_DOWN, 0);
-            usleep(50 * 1000);
+            usleep(30 * 1000);
             LiSendKeyboardEvent(0x08, KEY_ACTION_UP, 0);
-        } else {
-            // Character 0 will be our known sentinel value
-            
-            // Check if any characters exist which can't be represented in a basic key event
-            for (int i = 1; i < [inputText length]; i++) {
-                struct KeyEvent event = [KeyboardSupport translateKeyEvent:[inputText characterAtIndex:i] withModifierFlags:0];
-                if (event.keycode == 0) {
-                    // We found an unknown key, so send the entire string as UTF-8
-                    const char* utf8String = [inputText UTF8String];
-                    
-                    // Skip the first character which is our sentinel
-                    LiSendUtf8TextEvent(utf8String + 1, (int)strlen(utf8String) - 1);
-                    return;
-                }
-            }
-            
-            // We didn't find any unknown characters, so send them all as basic key events
-            for (int i = 1; i < [inputText length]; i++) {
-                struct KeyEvent event = [KeyboardSupport translateKeyEvent:[inputText characterAtIndex:i] withModifierFlags:0];
-                assert(event.keycode != 0);
-                [self sendLowLevelEvent:event];
-            }
+        } else if ([inputText length] > 1) {
+            // Character 0 is our known sentinel value; the rest is what was typed.
+            // Touch mod: always sent as text. Letters used to go out as a key
+            // press, then the key release 50 ms later in a second packet; when
+            // Wi-Fi held that release back the PC took the key as held down and
+            // repeated it ("one tap, many letters"). Text arrives in one piece,
+            // exactly as typed (any language, symbols, capitals).
+            NSString* typed = [inputText substringFromIndex:1];
+            const char* utf8String = [typed UTF8String];
+            LiSendUtf8TextEvent(utf8String, (int)strlen(utf8String));
         }
     });
     

@@ -836,6 +836,7 @@ static const CGFloat MLXGlassBarH = 34;
     NSMapTable<UITouch*, UILabel*>* _fingers;
     NSMutableSet<NSNumber*>* _latched;
     UIView* _bar;
+    CFTimeInterval _imeDown;
 }
 
 static NSArray* MLXGlassRows(void) {
@@ -1083,12 +1084,10 @@ static NSArray* MLXGlassRows(void) {
         }
         NSInteger vk = key.tag;
         if (vk == MLX_KEY_IME_TOGGLE) {
-            // Chinese/English like Google Pinyin: the PC's pinyin IME switches on a lone Shift
+            // Decided when the finger lifts: short tap or long press
+            _imeDown = CACurrentMediaTime();
+            [_fingers setObject:key forKey:touch];
             [self light:key on:YES];
-            MLXSendCombo(@[@0xA0]);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                [self light:key on:NO];
-            });
             continue;
         }
         if (vk == 0) {
@@ -1125,8 +1124,20 @@ static NSArray* MLXGlassRows(void) {
             continue;
         }
         [_fingers removeObjectForKey:touch];
-        MLXSendKey(key.tag, NO, [self latchedModifiers]);
         [self light:key on:NO];
+        if (key.tag == MLX_KEY_IME_TOGGLE) {
+            if (CACurrentMediaTime() - _imeDown < 0.5) {
+                // Tap: Chinese/English inside the PC's pinyin IME (a lone Shift,
+                // like Google Pinyin / Microsoft Pinyin / Sogou)
+                MLXSendCombo(@[@0xA0]);
+            }
+            else {
+                // Long press: Win+Space, the next input language (e.g. English -> 微软拼音)
+                MLXSendCombo(@[@0x5B, @0x20]);
+            }
+            continue;
+        }
+        MLXSendKey(key.tag, NO, [self latchedModifiers]);
         // A latched modifier lasts for one key
         if (_fingers.count == 0 && _latched.count > 0) {
             [self unlatchAll];
@@ -1145,7 +1156,9 @@ static NSArray* MLXGlassRows(void) {
 - (void)releaseAll {
     for (UITouch* touch in [[_fingers keyEnumerator] allObjects]) {
         UILabel* key = [_fingers objectForKey:touch];
-        MLXSendKey(key.tag, NO, 0);
+        if (key.tag != MLX_KEY_IME_TOGGLE) {
+            MLXSendKey(key.tag, NO, 0);
+        }
         [self light:key on:NO];
     }
     [_fingers removeAllObjects];
