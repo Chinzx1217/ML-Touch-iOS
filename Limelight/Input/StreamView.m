@@ -66,6 +66,10 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     MLXPerfOverlay* perfOverlay;
     MLXGyro* gyro;
     MLXKbHandle* kbHandle;
+    // what is needed to switch the control mode during the stream
+    BOOL mlSettingsAbsolute;
+    OnScreenControlsLevel mlOscLevel;
+    __weak ControllerSupport* mlControllerSupport;
 #endif
 
     id<UserInteractionDelegate> interactionDelegate;
@@ -107,6 +111,9 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     
     onScreenControls = [[OnScreenControls alloc] initWithView:self controllerSup:controllerSupport streamConfig:streamConfig];
     OnScreenControlsLevel level = (OnScreenControlsLevel)[settings.onscreenControls integerValue];
+    mlSettingsAbsolute = settings.absoluteTouchMode;
+    mlOscLevel = level;
+    mlControllerSupport = controllerSupport;
     if (nativeTouch) {
         Log(LOG_I, @"On-screen controls disabled in native multi-touch mode");
         [onScreenControls setLevel:OnScreenControlsLevelOff];
@@ -271,6 +278,12 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
             else {
                 [strongSelf mlShowGlassKeyboard:YES];
             }
+        };
+        sideBar.touchModeSwitched = ^(NSInteger mode) {
+            [weakSelf mlSwitchTouchMode:mode];
+        };
+        sideBar.touchModeNow = ^NSInteger(void) {
+            return [weakSelf mlTouchModeNow];
         };
         sideBar.gyroChanged = ^{
             StreamView* strongSelf = weakSelf;
@@ -442,6 +455,70 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     double duration = [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
     NSInteger curve = [note.userInfo[UIKeyboardAnimationCurveUserInfoKey] integerValue];
     [self mlAvoidKeyboardAnimated:YES duration:duration curve:curve];
+}
+
+// The control mode really in use (settings may say one thing, the host allow another)
+- (NSInteger)mlTouchModeNow {
+    if (MLKeyLayer()) {
+        return MLSessionTouchMode();
+    }
+    if (nativeTouch) {
+        return ML_TOUCH_NATIVE;
+    }
+    return [touchHandler isKindOfClass:[AbsoluteTouchHandler class]] ? ML_TOUCH_ABSOLUTE : ML_TOUCH_TRACKPAD;
+}
+
+// Side bar: switch between real touch, the two mouse styles and the key layer
+// while streaming. Everything the old mode held is let go first.
+- (void)mlSwitchTouchMode:(NSInteger)mode {
+    if ([self nativeTouchActive]) {
+        LiSendTouchEvent(LI_TOUCH_EVENT_CANCEL_ALL, 0, 0, 0, 0, 0, 0, LI_ROT_UNKNOWN);
+    }
+    [self forgetNativePointerIds];
+    nativeTouchSuppressed = NO;
+    [touchHandler touchesCancelled:[NSSet set] withEvent:nil];
+    LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+    LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_RIGHT);
+    if (keyOverlay != nil) {
+        [keyOverlay releaseAll];
+        [keyOverlay removeFromSuperview];
+        keyOverlay = nil;
+    }
+
+    [[NSUserDefaults standardUserDefaults] setInteger:mode forKey:ML_TOUCH_MODE_KEY];
+    nativeTouch = MLNativeTouch();
+    BOOL absoluteTouch = MLEffectiveAbsoluteTouch(mlSettingsAbsolute);
+    if (absoluteTouch) {
+        touchHandler = [[AbsoluteTouchHandler alloc] initWithView:self];
+    }
+    else {
+        touchHandler = [[RelativeTouchHandler alloc] initWithView:self];
+    }
+
+    if (nativeTouch || MLKeyLayer() || absoluteTouch) {
+        [onScreenControls setLevel:OnScreenControlsLevelOff];
+    }
+    else if (mlOscLevel == OnScreenControlsLevelAuto && mlControllerSupport != nil) {
+        [mlControllerSupport initAutoOnScreenControlMode:onScreenControls];
+    }
+    else {
+        [onScreenControls setLevel:mlOscLevel];
+    }
+
+    if (MLKeyLayer()) {
+        NSInteger layout = MLSessionTouchMode() == ML_TOUCH_KEYS_SHOOTER ? ML_LAYOUT_SHOOTER : ML_LAYOUT_ACTION;
+        keyOverlay = [[MLKeyOverlay alloc] initWithFrame:self.bounds layout:layout storeKey:MLKeyLayoutStoreKey(layout)];
+        __weak StreamView* weakSelf = self;
+        keyOverlay.videoPoint = ^CGPoint(CGPoint viewPoint) {
+            return [weakSelf adjustCoordinatesForVideoArea:viewPoint];
+        };
+        keyOverlay.videoSize = ^CGSize(void) {
+            return [weakSelf getVideoAreaSize];
+        };
+        [self addSubview:keyOverlay];
+    }
+    Log(LOG_I, @"Touch mod: control mode switched to %d", (int)mode);
+    [self showTouchModeStatus];
 }
 
 // Every key held by the touch mod's own keyboards and keys goes up on the PC

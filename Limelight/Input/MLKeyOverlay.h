@@ -484,11 +484,11 @@ static NSString* const MLStickDragOwner = @"stickDrag";
         return;
     }
     if (cam.direct) {
-        // Same as the original direct-click mode: the left button was already
-        // down, a long press swaps it for the right button until the finger lifts
-        cam.rightHeld = YES;
-        LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
-        LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_RIGHT);
+        // Direct-click mode: the left button is already down and stays down,
+        // so holding and dragging selects text (it used to swap to a right
+        // click here, which made selecting impossible). Right click = the
+        // 瞄准/右键 key, or the mouse modes' two-finger tap.
+        return;
     }
     else {
         cam.armed = YES;

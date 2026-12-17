@@ -1691,6 +1691,9 @@ static NSString* const MLXMotionStateNotification = @"MLXMotionStateNotification
 @property (nonatomic, copy) void (^perfChanged)(void);
 @property (nonatomic, copy) void (^gyroChanged)(void);
 @property (nonatomic, copy) void (^handleLookChanged)(void);
+// Control mode switched live from the side bar (ML_TOUCH_* value), and the mode in use now
+@property (nonatomic, copy) void (^touchModeSwitched)(NSInteger mode);
+@property (nonatomic, copy) NSInteger (^touchModeNow)(void);
 - (void)applyHandleLook;
 - (void)close;
 - (void)stop;
@@ -1892,7 +1895,31 @@ static inline void MLXLayoutHandleBar(UIView* bar, BOOL left) {
     _info = [self addLabel:@"" y:46 size:12 bold:NO alpha:0.6];
     [self refreshStatus];
 
-    CGFloat y = 82;
+    // Control mode: real touch, mouse (click where touched), trackpad mouse or key layer.
+    // Switches at once, no reconnect.
+    [self addLabel:@"操作方式（随时切换，不用重连）" y:72 size:12 bold:NO alpha:0.6];
+    NSInteger now = self.touchModeNow != nil ? self.touchModeNow() : MLSessionTouchMode();
+    NSInteger keyMode = now == ML_TOUCH_KEYS_SHOOTER ? ML_TOUCH_KEYS_SHOOTER : ML_TOUCH_KEYS_ACTION;
+    NSArray* modes = @[@[@"多点触控", @(ML_TOUCH_NATIVE)],
+                       @[@"鼠标·点击", @(ML_TOUCH_ABSOLUTE)],
+                       @[@"鼠标·触控板", @(ML_TOUCH_TRACKPAD)],
+                       @[@"按键层", @(keyMode)]];
+    CGFloat mx0 = 14, mgap = 6;
+    CGFloat mw = (pw - mx0 * 2 - mgap * 3) / 4;
+    for (NSUInteger i = 0; i < modes.count; i++) {
+        NSInteger mode = [modes[i][1] integerValue];
+        MLXButton* chip = [MLXButton buttonTitled:modes[i][0] tapped:^{
+            if (weakSelf.touchModeSwitched != nil) {
+                weakSelf.touchModeSwitched(mode);
+            }
+            [weakSelf showMainPage];
+        }];
+        chip.frame = CGRectMake(mx0 + i * (mw + mgap), 96, mw, 38);
+        chip.chosen = (mode == now);
+        [_scroll addSubview:chip];
+    }
+
+    CGFloat y = 146;
     MLXButton* keyboard = [MLXButton buttonTitled:@"⌨\n键盘" tapped:^{
         [weakSelf close];
         if (weakSelf.toggleKeyboard != nil) {
