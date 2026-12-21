@@ -64,6 +64,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     MLXKeyRow* keyRow;
     CGRect mlSystemKeyboardFrame;
     MLXPerfOverlay* perfOverlay;
+    MLXStatusOverlay* statusOverlay;
     MLXGyro* gyro;
     MLXKbHandle* kbHandle;
     // what is needed to switch the control mode during the stream
@@ -256,6 +257,13 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
                 [strongSelf->perfOverlay refreshSettings];
             }
         };
+        sideBar.statusChanged = ^{
+            StreamView* strongSelf = weakSelf;
+            if (strongSelf != nil) {
+                [strongSelf->statusOverlay refreshSettings];
+                [strongSelf->perfOverlay setNeedsLayout];   // makes room below
+            }
+        };
         sideBar.handleLookChanged = ^{
             StreamView* strongSelf = weakSelf;
             if (strongSelf != nil) {
@@ -302,6 +310,8 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         }
         return [NSString stringWithFormat:@"%d×%d · %d FPS · %.0f Mbps", config.width, config.height, config.frameRate, config.bitRate / 1000.0];
     };
+    [UIDevice currentDevice].batteryMonitoringEnabled = YES;
+    statusOverlay = [[MLXStatusOverlay alloc] initWithFrame:CGRectZero];
     gyro = [[MLXGyro alloc] init];
 
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(mlKeyboardWillChange:)
@@ -331,6 +341,12 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         [perfOverlay refreshSettings];
         [perfOverlay setNeedsLayout];
     }
+    if (statusOverlay != nil) {
+        [host addSubview:statusOverlay];
+        [host bringSubviewToFront:statusOverlay];
+        [statusOverlay refreshSettings];
+        [statusOverlay setNeedsLayout];
+    }
     for (UIView* view in @[customKeys ?: [NSNull null], kbHandle ?: [NSNull null], sideBar ?: [NSNull null]]) {
         if (![view isKindOfClass:[UIView class]]) {
             continue;
@@ -353,6 +369,8 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         [sideBar stop];
         [perfOverlay stop];
         [perfOverlay removeFromSuperview];
+        [statusOverlay stop];
+        [statusOverlay removeFromSuperview];
         [gyro stop];
         [kbHandle stop];
         [kbHandle removeFromSuperview];

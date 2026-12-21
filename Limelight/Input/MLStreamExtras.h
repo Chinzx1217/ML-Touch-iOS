@@ -324,6 +324,7 @@ static inline BOOL MLXHardwareKeysCapturing(void) {
 @property (nonatomic, copy) void (^tapped)(void);
 @property (nonatomic, copy) void (^longPressed)(void);
 @property (nonatomic) BOOL chosen;     // chips: the selected choice
+@property (nonatomic) CGSize touchMargin; // small buttons: also take touches this far outside
 @end
 
 @implementation MLXButton {
@@ -346,6 +347,10 @@ static inline BOOL MLXHardwareKeysCapturing(void) {
     [button addTarget:button action:@selector(fire) forControlEvents:UIControlEventTouchUpInside];
     [button addTarget:button action:@selector(startPress) forControlEvents:UIControlEventTouchDown];
     return button;
+}
+
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent*)event {
+    return CGRectContainsPoint(CGRectInset(self.bounds, -_touchMargin.width, -_touchMargin.height), point);
 }
 
 - (void)startPress {
@@ -1326,6 +1331,111 @@ static NSArray<NSArray*>* MLXKeyRowItems(void) {
 
 @end
 
+#pragma mark - Clock and battery
+
+static inline NSString* MLXClockText(void) {
+    static NSDateFormatter* formatter;
+    if (formatter == nil) {
+        formatter = [[NSDateFormatter alloc] init];
+        formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        formatter.dateFormat = @"HH:mm";
+    }
+    formatter.timeZone = [NSTimeZone localTimeZone];
+    return [formatter stringFromDate:[NSDate date]];
+}
+
+// This device's battery (needs batteryMonitoringEnabled, on during a stream)
+static inline NSString* MLXBatteryText(void) {
+    UIDevice* device = [UIDevice currentDevice];
+    float level = device.batteryLevel;
+    if (level < 0) {
+        return @"电量 --";
+    }
+    BOOL charging = device.batteryState == UIDeviceBatteryStateCharging || device.batteryState == UIDeviceBatteryStateFull;
+    return [NSString stringWithFormat:@"%@ %d%%", charging ? @"充电" : @"电量", (int)lroundf(level * 100)];
+}
+
+static const CGFloat MLXStatusHeight = 22;
+
+// One small line at the top left, each part switched by tapping it in the side
+// bar. The text only changes once a minute, so it is redrawn only then.
+@interface MLXStatusOverlay : UIView
+- (void)refreshSettings;
+- (void)stop;
+@end
+
+@implementation MLXStatusOverlay {
+    UILabel* _label;
+    NSTimer* _timer;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.userInteractionEnabled = NO;   // fingers go straight through to the game
+        self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
+        self.layer.cornerRadius = 8;
+        _label = [[UILabel alloc] init];
+        _label.textColor = [UIColor whiteColor];
+        _label.textAlignment = NSTextAlignmentCenter;
+        _label.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightSemibold];
+        [self addSubview:_label];
+        self.hidden = YES;
+    }
+    return self;
+}
+
+- (void)refreshSettings {
+    [self stop];
+    BOOL on = MLClockOn() || MLBatteryOn();
+    self.hidden = !on;
+    if (on) {
+        [self tick];
+        _timer = [NSTimer scheduledTimerWithTimeInterval:2.0 target:self selector:@selector(tick) userInfo:nil repeats:YES];
+        _timer.tolerance = 0.5;
+    }
+}
+
+- (void)stop {
+    [_timer invalidate];
+    _timer = nil;
+}
+
+- (void)tick {
+    NSMutableArray<NSString*>* parts = [[NSMutableArray alloc] init];
+    if (MLClockOn()) {
+        [parts addObject:MLXClockText()];
+    }
+    if (MLBatteryOn()) {
+        [parts addObject:MLXBatteryText()];
+    }
+    NSString* text = [parts componentsJoinedByString:@"  "];
+    if (![text isEqualToString:_label.text]) {
+        _label.text = text;
+        [self setNeedsLayout];
+    }
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    UIView* host = self.superview;
+    if (host == nil) {
+        return;
+    }
+    CGFloat w = ceil([_label sizeThatFits:CGSizeMake(CGFLOAT_MAX, MLXStatusHeight)].width);
+    CGRect frame = CGRectMake(10, 10, w + 16, MLXStatusHeight);
+    if (@available(iOS 11.0, *)) {
+        frame.origin.x += host.safeAreaInsets.left;
+        frame.origin.y += host.safeAreaInsets.top;
+    }
+    if (!CGRectEqualToRect(self.frame, frame)) {
+        self.frame = frame;
+    }
+    _label.frame = CGRectMake(8, 0, w, MLXStatusHeight);
+}
+
+@end
+
 #pragma mark - Performance overlay
 
 // A small box in a corner, off by default. It reads a few counters once a
@@ -1485,7 +1595,9 @@ static float MLXAppCpuPercent(void) {
         return;
     }
     CGSize size = [_label sizeThatFits:CGSizeMake(host.bounds.size.width / 2, CGFLOAT_MAX)];
-    CGRect frame = CGRectMake(10, 10, ceil(size.width) + 16, ceil(size.height) + 10);
+    // Below the clock / battery line when that is on
+    CGFloat top = (MLClockOn() || MLBatteryOn()) ? 10 + MLXStatusHeight + 4 : 10;
+    CGRect frame = CGRectMake(10, top, ceil(size.width) + 16, ceil(size.height) + 10);
     if (@available(iOS 11.0, *)) {
         frame.origin.x += host.safeAreaInsets.left;
         frame.origin.y += host.safeAreaInsets.top;
@@ -1689,6 +1801,7 @@ static NSString* const MLXMotionStateNotification = @"MLXMotionStateNotification
 @property (nonatomic, weak) MLXCustomKeysView* customKeys;
 @property (nonatomic, copy) void (^customKeysSwitched)(BOOL on);
 @property (nonatomic, copy) void (^perfChanged)(void);
+@property (nonatomic, copy) void (^statusChanged)(void);   // clock / battery at the top left switched
 @property (nonatomic, copy) void (^gyroChanged)(void);
 @property (nonatomic, copy) void (^handleLookChanged)(void);
 // Control mode switched live from the side bar (ML_TOUCH_* value), and the mode in use now
@@ -1712,6 +1825,8 @@ static NSString* const MLXHandleYStore = @"mlHandleY";       // centre, fraction
     UIScrollView* _scroll;
     UILabel* _latency;
     UILabel* _info;
+    MLXButton* _clock;
+    MLXButton* _battery;
     BOOL _open;
     NSTimer* _timer;
 
@@ -1893,6 +2008,25 @@ static inline void MLXLayoutHandleBar(UIView* bar, BOOL left) {
     _latency.clipsToBounds = YES;
     [_scroll addSubview:_latency];
     _info = [self addLabel:@"" y:46 size:12 bold:NO alpha:0.6];
+
+    // Time and battery; a tap keeps that one at the top left of the picture (lit = kept)
+    CGFloat clockW = 46, batteryW = 70;
+    _battery = [MLXButton buttonTitled:@"" tapped:^{ [weakSelf toggleStatusKey:ML_BATTERY_ON_KEY]; }];
+    _battery.frame = CGRectMake(pw - 18 - batteryW, 47, batteryW, 23);
+    _battery.chosen = MLBatteryOn();
+    _clock = [MLXButton buttonTitled:@"" tapped:^{ [weakSelf toggleStatusKey:ML_CLOCK_ON_KEY]; }];
+    _clock.frame = CGRectMake(CGRectGetMinX(_battery.frame) - 6 - clockW, 47, clockW, 23);
+    _clock.chosen = MLClockOn();
+    for (MLXButton* chip in @[_clock, _battery]) {
+        chip.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+        chip.titleLabel.numberOfLines = 1;
+        chip.layer.cornerRadius = 11.5;
+        chip.touchMargin = CGSizeMake(3, 11);
+        [_scroll addSubview:chip];
+    }
+    CGRect infoFrame = _info.frame;
+    infoFrame.size.width = CGRectGetMinX(_clock.frame) - 6 - infoFrame.origin.x;
+    _info.frame = infoFrame;
     [self refreshStatus];
 
     // Control mode: real touch, mouse (click where touched), trackpad mouse or key layer.
@@ -2461,6 +2595,23 @@ static inline void MLXLayoutHandleBar(UIView* bar, BOOL left) {
         _latency.backgroundColor = MLXTileColor();
     }
     _info.text = self.streamInfo != nil ? self.streamInfo() : @"";
+    NSString* clock = MLXClockText();
+    if (![clock isEqualToString:[_clock titleForState:UIControlStateNormal]]) {
+        [_clock setTitle:clock forState:UIControlStateNormal];
+    }
+    NSString* battery = MLXBatteryText();
+    if (![battery isEqualToString:[_battery titleForState:UIControlStateNormal]]) {
+        [_battery setTitle:battery forState:UIControlStateNormal];
+    }
+}
+
+- (void)toggleStatusKey:(NSString*)key {
+    [[NSUserDefaults standardUserDefaults] setBool:!MLBoolSetting(key, NO) forKey:key];
+    _clock.chosen = MLClockOn();
+    _battery.chosen = MLBatteryOn();
+    if (self.statusChanged != nil) {
+        self.statusChanged();
+    }
 }
 
 - (void)altTabTapped {

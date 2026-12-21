@@ -130,6 +130,13 @@ static inline NSInteger MLPerfItems(void) {
     return v ? [v integerValue] : (ML_PERF_NET | ML_PERF_TOTAL | ML_PERF_HOST_FPS | ML_PERF_DEV_FPS);
 }
 
+// Clock and battery kept at the top left during a stream (both default off;
+// switched by tapping them in the side bar)
+#define ML_CLOCK_ON_KEY       @"mlClockOn"
+#define ML_BATTERY_ON_KEY     @"mlBatteryOn"
+static inline BOOL MLClockOn(void) { return MLBoolSetting(ML_CLOCK_ON_KEY, NO); }
+static inline BOOL MLBatteryOn(void) { return MLBoolSetting(ML_BATTERY_ON_KEY, NO); }
+
 // Gyro: 0 = off, 1 = gyro aim (turns into mouse movement, works in any PC game),
 // 2 = gamepad motion (the PlayStation pad the PC sees gets real gyro/accel data)
 #define ML_GYRO_MODE_KEY      @"mlGyroMode"
