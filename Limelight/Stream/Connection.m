@@ -302,9 +302,16 @@ void ArCleanup(void)
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
 
+// Touch mod: sound only on the PC, this device stays silent
+static BOOL mlMuted;
+
 void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
 {
     int decodeLen;
+
+    if (mlMuted) {
+        return;
+    }
     
     // Don't queue if there's already more than 30 ms of audio data waiting
     // in Moonlight's audio queue.
@@ -459,6 +466,7 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
     renderer = myRenderer;
     _callbacks = callbacks;
     mlUltraLow = MLUltraLowLatency();
+    mlMuted = MLAudioOut(config.playAudioOnPC) == 1;
 
     LiInitializeStreamConfiguration(&_streamConfig);
     _streamConfig.width = config.width;

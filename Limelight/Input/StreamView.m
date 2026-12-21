@@ -17,6 +17,8 @@
 #if !TARGET_OS_TV
 #import "MLKeyOverlay.h"
 #import "MLStreamExtras.h"
+#import "HttpManager.h"
+#import "AppAssetResponse.h"
 #else
 @class MLKeyOverlay;
 #endif
@@ -138,7 +140,12 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         Log(LOG_I, @"On-screen controls disabled in absolute touch mode");
         [onScreenControls setLevel:OnScreenControlsLevelOff];
     }
-    else if (level == OnScreenControlsLevelAuto) {
+    else if (!MLOnScreenPadOn(settings.absoluteTouchMode, level != OnScreenControlsLevelOff)) {
+        Log(LOG_I, @"Trackpad mode without on-screen controls");
+        [onScreenControls setLevel:OnScreenControlsLevelOff];
+    }
+    else if (level == OnScreenControlsLevelAuto || level == OnScreenControlsLevelOff) {
+        // (Off here = the pad was picked as control mode, whatever the settings page says)
         [controllerSupport initAutoOnScreenControlMode:onScreenControls];
     }
     else {
@@ -264,6 +271,9 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
                 [strongSelf->perfOverlay setNeedsLayout];   // makes room below
             }
         };
+        sideBar.fetchPcScreen = ^(void (^done)(NSInteger screens)) {
+            [weakSelf mlFetchPcScreen:done];
+        };
         sideBar.handleLookChanged = ^{
             StreamView* strongSelf = weakSelf;
             if (strongSelf != nil) {
@@ -326,6 +336,66 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     MLXSetHardwareKeysLive(fast);
     Log(LOG_I, @"Touch mod: side bar %d, custom keys %d, keyboard %d, direct keyboard %d",
         MLEdgePanelOn(), MLCustomKeysOn(), MLExtKeyboardOn(), fast);
+}
+
+// The stream is up: the PC's own screen is off unless asked for
+- (void)mlConnected {
+    if (!MLPcScreenOn()) {
+        return;
+    }
+    __weak StreamView* weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (weakSelf.window != nil) {
+            MLXSendPcScreen(YES);
+        }
+    });
+}
+
+// The helper on the PC appends a status line to the box art files, so it comes
+// over the normal paired connection. screens: real monitors, -1 = no helper.
+- (void)mlFetchPcScreen:(void (^)(NSInteger screens))done {
+    StreamConfiguration* config = [self.mlControl mlStreamConfig];
+    NSString* host = config.host, * app = config.appID;
+    unsigned short port = config.httpsPort;
+    NSData* cert = config.serverCert;
+    if (host == nil || app == nil) {
+        done(-1);
+        return;
+    }
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSInteger screens = -1, w = 0, h = 0;
+        HttpManager* http = [[HttpManager alloc] initWithAddress:host httpsPort:port serverCert:cert];
+        NSURLRequest* plain = [http newAppAssetRequestWithAppId:app];
+        if (plain != nil) {
+            NSMutableURLRequest* request = [plain mutableCopy];
+            request.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+            AppAssetResponse* response = [[AppAssetResponse alloc] init];
+            [http executeRequestSynchronously:[HttpRequest requestForResponse:response withUrlRequest:request]];
+            NSData* data = response.data;
+            NSRange mark = data == nil ? NSMakeRange(NSNotFound, 0)
+                : [data rangeOfData:[@"MLTOUCH1 " dataUsingEncoding:NSASCIIStringEncoding] options:NSDataSearchBackwards range:NSMakeRange(0, data.length)];
+            if (mark.location != NSNotFound) {
+                NSString* line = [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(mark.location, data.length - mark.location)]
+                                                       encoding:NSASCIIStringEncoding];
+                for (NSString* part in [line componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]) {
+                    NSArray<NSString*>* kv = [part componentsSeparatedByString:@"="];
+                    if (kv.count != 2) {
+                        continue;
+                    }
+                    if ([kv[0] isEqualToString:@"screens"]) { screens = [kv[1] integerValue]; }
+                    if ([kv[0] isEqualToString:@"w"]) { w = [kv[1] integerValue]; }
+                    if ([kv[0] isEqualToString:@"h"]) { h = [kv[1] integerValue]; }
+                }
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (w > 0 && h > 0) {
+                [[NSUserDefaults standardUserDefaults] setInteger:w forKey:ML_PC_W_KEY];
+                [[NSUserDefaults standardUserDefaults] setInteger:h forKey:ML_PC_H_KEY];
+            }
+            done(screens);
+        });
+    });
 }
 
 - (void)didMoveToWindow {
@@ -483,7 +553,10 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     if (nativeTouch) {
         return ML_TOUCH_NATIVE;
     }
-    return [touchHandler isKindOfClass:[AbsoluteTouchHandler class]] ? ML_TOUCH_ABSOLUTE : ML_TOUCH_TRACKPAD;
+    if ([touchHandler isKindOfClass:[AbsoluteTouchHandler class]]) {
+        return ML_TOUCH_ABSOLUTE;
+    }
+    return MLOnScreenPadOn(mlSettingsAbsolute, mlOscLevel != OnScreenControlsLevelOff) ? ML_TOUCH_TRACKPAD_PAD : ML_TOUCH_TRACKPAD;
 }
 
 // Side bar: switch between real touch, the two mouse styles and the key layer
@@ -513,10 +586,10 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         touchHandler = [[RelativeTouchHandler alloc] initWithView:self];
     }
 
-    if (nativeTouch || MLKeyLayer() || absoluteTouch) {
+    if (!MLOnScreenPadOn(mlSettingsAbsolute, mlOscLevel != OnScreenControlsLevelOff)) {
         [onScreenControls setLevel:OnScreenControlsLevelOff];
     }
-    else if (mlOscLevel == OnScreenControlsLevelAuto && mlControllerSupport != nil) {
+    else if ((mlOscLevel == OnScreenControlsLevelAuto || mlOscLevel == OnScreenControlsLevelOff) && mlControllerSupport != nil) {
         [mlControllerSupport initAutoOnScreenControlMode:onScreenControls];
     }
     else {

@@ -335,13 +335,31 @@ BOOL isCustomResolution(CGSize res) {
     y = [self addTouchModSliderTitled:@"把手：不透明度" key:ML_HANDLE_ALPHA_KEY value:MLHandleAlpha() min:0.2 max:1.0 tag:9106 at:y x:x width:width like:sampleLabel];
 
     y = [self addTouchModLabel:@"串流分辨率" at:y x:x width:width like:sampleLabel tag:0];
-    UISegmentedControl* follow = [[UISegmentedControl alloc] initWithItems:@[@"按上面的设置", @"跟随本机屏幕", @"跟随电脑 1920×1080"]];
+    UISegmentedControl* follow = [[UISegmentedControl alloc] initWithItems:@[@"自定义（按上面的设置）", @"跟随客户端", @"跟随电脑"]];
     follow.frame = CGRectMake(x, y, width, 29);
     follow.selectedSegmentIndex = MLResFollow();
     follow.accessibilityIdentifier = ML_RES_FOLLOW_KEY;
     [follow addTarget:self action:@selector(touchModIndexChanged:) forControlEvents:UIControlEventValueChanged];
     [self.scrollView addSubview:follow];
     y = CGRectGetMaxY(follow.frame) + 16;
+
+    y = [self addTouchModLabel:@"电脑屏幕（串流时，电脑要装助手）" at:y x:x width:width like:sampleLabel tag:0];
+    UISegmentedControl* pcScreen = [[UISegmentedControl alloc] initWithItems:@[@"关掉（默认）", @"同时显示"]];
+    pcScreen.frame = CGRectMake(x, y, width, 29);
+    pcScreen.selectedSegmentIndex = MLPcScreenOn() ? 1 : 0;
+    pcScreen.accessibilityIdentifier = ML_PC_SCREEN_KEY;
+    [pcScreen addTarget:self action:@selector(touchModIndexChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.scrollView addSubview:pcScreen];
+    y = CGRectGetMaxY(pcScreen.frame) + 16;
+
+    y = [self addTouchModLabel:@"声音播放在（下次连接生效）" at:y x:x width:width like:sampleLabel tag:0];
+    UISegmentedControl* audioOut = [[UISegmentedControl alloc] initWithItems:@[@"客户端（默认）", @"电脑", @"两边同时"]];
+    audioOut.frame = CGRectMake(x, y, width, 29);
+    audioOut.selectedSegmentIndex = MLAudioOut([self.audioOnPCSelector selectedSegmentIndex] == 1);
+    audioOut.accessibilityIdentifier = ML_AUDIO_OUT_KEY;
+    [audioOut addTarget:self action:@selector(touchModIndexChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.scrollView addSubview:audioOut];
+    y = CGRectGetMaxY(audioOut.frame) + 16;
 
     y = [self addTouchModLabel:@"手柄在电脑上是（屏幕手柄、自定义手柄键、MFi 手柄）" at:y x:x width:width like:sampleLabel tag:0];
     UISegmentedControl* pad = [[UISegmentedControl alloc] initWithItems:@[@"Xbox · XInput（默认）", @"PlayStation · DirectInput"]];

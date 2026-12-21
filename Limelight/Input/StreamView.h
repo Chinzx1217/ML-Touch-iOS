@@ -40,6 +40,9 @@
                   config:(StreamConfiguration*)streamConfig;
 - (void) showOnScreenControls;
 - (void) showTouchModeStatus;
+#if !TARGET_OS_TV
+- (void) mlConnected;   // touch mod: the stream is up
+#endif
 - (OnScreenControlsLevel) getCurrentOscState;
 
 // Touch mod: set by StreamFrameViewController before setupStreamView

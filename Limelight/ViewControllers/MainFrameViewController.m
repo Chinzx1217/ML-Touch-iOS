@@ -654,8 +654,9 @@ static NSMutableSet* hostList;
         _streamConfig.height = (int)device.height;
     }
     else if (MLResFollow() == 2) {
-        _streamConfig.width = 1920;
-        _streamConfig.height = 1080;
+        CGSize pc = MLPcStreamSize();
+        _streamConfig.width = (int)pc.width;
+        _streamConfig.height = (int)pc.height;
     }
     // Ultra-low-latency mode always runs at 60 FPS (a new frame every 16.7 ms)
     if (MLUltraLowLatency() && _streamConfig.frameRate < 60) {
@@ -675,7 +676,7 @@ static NSMutableSet* hostList;
     
     _streamConfig.bitRate = [streamSettings.bitrate intValue];
     _streamConfig.optimizeGameSettings = streamSettings.optimizeGames;
-    _streamConfig.playAudioOnPC = streamSettings.playAudioOnPC;
+    _streamConfig.playAudioOnPC = MLAudioOut(streamSettings.playAudioOnPC) != 0;
     _streamConfig.useFramePacing = streamSettings.useFramePacing;
     _streamConfig.swapABXYButtons = streamSettings.swapABXYButtons;
     
@@ -919,12 +920,13 @@ static NSMutableSet* hostList;
     NSString* appKey = [NSString stringWithFormat:@"mlTouchMode.%@.%@", app.host.uuid, app.id];
     NSInteger lastMode = [defaults integerForKey:appKey];
 
-    NSArray<NSNumber*>* modes = @[@(ML_TOUCH_KEYS_ACTION), @(ML_TOUCH_KEYS_SHOOTER), @(ML_TOUCH_NATIVE), @(ML_TOUCH_TRACKPAD), @(ML_TOUCH_ABSOLUTE), @(ML_TOUCH_FOLLOW_SETTINGS)];
+    NSArray<NSNumber*>* modes = @[@(ML_TOUCH_KEYS_ACTION), @(ML_TOUCH_KEYS_SHOOTER), @(ML_TOUCH_NATIVE), @(ML_TOUCH_TRACKPAD), @(ML_TOUCH_TRACKPAD_PAD), @(ML_TOUCH_ABSOLUTE), @(ML_TOUCH_FOLLOW_SETTINGS)];
     NSDictionary<NSNumber*, NSString*>* titles = @{
         @(ML_TOUCH_KEYS_ACTION): @"按键层：动作游戏（原神键位，摇杆 + 技能键）",
         @(ML_TOUCH_KEYS_SHOOTER): @"按键层：射击游戏（摇杆 + 开火/瞄准）",
         @(ML_TOUCH_NATIVE): @"多点触控直传（游戏自己支持触屏时用）",
-        @(ML_TOUCH_TRACKPAD): @"触控板鼠标 + 屏幕手柄",
+        @(ML_TOUCH_TRACKPAD): @"触控板（鼠标，没有手柄按键）",
+        @(ML_TOUCH_TRACKPAD_PAD): @"触控板＋手柄（鼠标 + 屏幕手柄）",
         @(ML_TOUCH_ABSOLUTE): @"点哪里就点哪里（鼠标）",
         @(ML_TOUCH_FOLLOW_SETTINGS): @"跟随设置页",
     };

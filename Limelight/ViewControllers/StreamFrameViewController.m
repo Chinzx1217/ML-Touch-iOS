@@ -483,6 +483,9 @@
         
         [self->_streamView showOnScreenControls];
         [self->_streamView showTouchModeStatus];
+#if !TARGET_OS_TV
+        [self->_streamView mlConnected];
+#endif
 
         [self->_controllerSupport connectionEstablished];
         

@@ -11,11 +11,12 @@
 // Touch mod: the control mode picked for the stream that is about to start.
 // Stored in NSUserDefaults so the Core Data model stays untouched.
 #define ML_TOUCH_FOLLOW_SETTINGS 0  // whatever the settings page says (original behaviour)
-#define ML_TOUCH_TRACKPAD        1  // trackpad mouse + on-screen controller
+#define ML_TOUCH_TRACKPAD        1  // trackpad mouse, nothing on the picture
 #define ML_TOUCH_ABSOLUTE        2  // tap = click at that spot
 #define ML_TOUCH_NATIVE          3  // real multi-touch passed to the host (Sunshine)
 #define ML_TOUCH_KEYS_ACTION     4  // on-screen key layer, action game keys (keyboard + mouse)
 #define ML_TOUCH_KEYS_SHOOTER    5  // on-screen key layer, shooter keys (keyboard + mouse)
+#define ML_TOUCH_TRACKPAD_PAD    6  // trackpad mouse + the original on-screen gamepad
 #define ML_TOUCH_MODE_KEY @"mlSessionTouchMode"
 
 // Settings page values (NSUserDefaults)
@@ -163,9 +164,39 @@ static inline CGSize MLDeviceStreamSize(void) {
     return CGSizeMake(((int)w) & ~1, ((int)h) & ~1);
 }
 
-// The original on-screen controller is only shown in the original trackpad mode
-static inline BOOL MLOnScreenControllerAllowed(BOOL settingsAbsolute) {
-    return !MLEffectiveAbsoluteTouch(settingsAbsolute) && !MLNativeTouch() && !MLKeyLayer();
+// The original on-screen gamepad: in its own mode always, never in the other modes;
+// "follow the settings" does what the original settings page says
+static inline BOOL MLOnScreenPadOn(BOOL settingsAbsolute, BOOL settingsPadOn) {
+    NSInteger mode = MLSessionTouchMode();
+    if (mode == ML_TOUCH_FOLLOW_SETTINGS) {
+        return settingsPadOn && !settingsAbsolute;
+    }
+    return mode == ML_TOUCH_TRACKPAD_PAD;
+}
+
+// The PC's own screen during a stream: off (default) or showing the same picture.
+// Done by the helper on the PC, asked for with a key combo (see MLXSendPcScreen).
+#define ML_PC_SCREEN_KEY      @"mlPcScreen"
+static inline BOOL MLPcScreenOn(void) { return [[NSUserDefaults standardUserDefaults] integerForKey:ML_PC_SCREEN_KEY] == 1; }
+
+// The PC screen's own resolution, as the helper last reported it
+#define ML_PC_W_KEY           @"mlPcW"
+#define ML_PC_H_KEY           @"mlPcH"
+static inline CGSize MLPcStreamSize(void) {
+    NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+    NSInteger w = [d integerForKey:ML_PC_W_KEY], h = [d integerForKey:ML_PC_H_KEY];
+    return w >= 640 && h >= 480 && w <= 4096 && h <= 4096 ? CGSizeMake(w & ~1, h & ~1) : CGSizeMake(1920, 1080);
+}
+
+// Where the sound plays: 0 = this device (default), 1 = the PC, 2 = both.
+// Never chosen here: the original "play audio on PC" switch decides.
+#define ML_AUDIO_OUT_KEY      @"mlAudioOut"
+static inline NSInteger MLAudioOut(BOOL originalOnPC) {
+    NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+    if ([d objectForKey:ML_AUDIO_OUT_KEY] == nil) {
+        return originalOnPC ? 2 : 0;
+    }
+    return [d integerForKey:ML_AUDIO_OUT_KEY];
 }
 
 @interface TemporarySettings : NSObject

@@ -42,7 +42,9 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 #define EMULATING_SELECT     0x1
 #define EMULATING_SPECIAL    0x2
     
-    bool _oscEnabled;
+    // Touch mod: what the settings page says; the control mode can change during the stream
+    BOOL _settingsPadOn;
+    BOOL _settingsAbsolute;
     char _controllerNumbers;
     bool _multiController;
     bool _swapABXYButtons;
@@ -57,7 +59,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 -(void) rumble:(unsigned short)controllerNumber lowFreqMotor:(unsigned short)lowFreqMotor highFreqMotor:(unsigned short)highFreqMotor
 {
     Controller* controller = [_controllers objectForKey:[NSNumber numberWithInteger:controllerNumber]];
-    if (controller == nil && controllerNumber == 0 && _oscEnabled) {
+    if (controller == nil && controllerNumber == 0 && [self oscEnabled]) {
         // TODO: Rumble emulation for OSC
     }
     if (controller == nil) {
@@ -72,7 +74,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 -(void) rumbleTriggers:(uint16_t)controllerNumber leftTrigger:(uint16_t)leftTrigger rightTrigger:(uint16_t)rightTrigger
 {
     Controller* controller = [_controllers objectForKey:[NSNumber numberWithInteger:controllerNumber]];
-    if (controller == nil && controllerNumber == 0 && _oscEnabled) {
+    if (controller == nil && controllerNumber == 0 && [self oscEnabled]) {
         // TODO: Trigger rumble emulation for OSC
     }
     if (controller == nil) {
@@ -316,9 +318,14 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     }
 }
 
+-(BOOL) oscEnabled
+{
+    return MLOnScreenPadOn(_settingsAbsolute, _settingsPadOn);
+}
+
 -(uint16_t) getActiveGamepadMask
 {
-    return (_multiController ? _controllerNumbers : 1) | (_oscEnabled ? 1 : 0);
+    return (_multiController ? _controllerNumbers : 1) | ([self oscEnabled] ? 1 : 0);
 }
 
 -(void) updateFinished:(Controller*)controller
@@ -935,6 +942,12 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
         return;
     }
     
+    // Touch mod: no pad in the other control modes, also when a controller connects later
+    if (![self oscEnabled]) {
+        [_osc setLevel:OnScreenControlsLevelOff];
+        return;
+    }
+
     OnScreenControlsLevel level = OnScreenControlsLevelFull;
     
     // We currently stop after the first controller we find.
@@ -1071,9 +1084,10 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     OnScreenControlsLevel level = (OnScreenControlsLevel)[settings.onscreenControls integerValue];
     
     // Even if no gamepads are present, we will always count one if OSC is enabled,
-    // or it's set to auto and no keyboard or mouse is present. Absolute touch mode
-    // disables the OSC.
-    if (level != OnScreenControlsLevelOff && (![ControllerSupport hasKeyboardOrMouse] || level != OnScreenControlsLevelAuto) && MLOnScreenControllerAllowed(settings.absoluteTouchMode)) {
+    // or it's set to auto and no keyboard or mouse is present. The other control
+    // modes have no OSC.
+    if (MLOnScreenPadOn(settings.absoluteTouchMode, level != OnScreenControlsLevelOff) &&
+        (![ControllerSupport hasKeyboardOrMouse] || level == OnScreenControlsLevelSimple || level == OnScreenControlsLevelFull)) {
         mask |= 0x1;
     }
     
@@ -1100,7 +1114,9 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     _oscController.playerIndex = 0;
 
     DataManager* dataMan = [[DataManager alloc] init];
-    _oscEnabled = (OnScreenControlsLevel)[[dataMan getSettings].onscreenControls integerValue] != OnScreenControlsLevelOff;
+    TemporarySettings* oscSettings = [dataMan getSettings];
+    _settingsPadOn = (OnScreenControlsLevel)[oscSettings.onscreenControls integerValue] != OnScreenControlsLevelOff;
+    _settingsAbsolute = oscSettings.absoluteTouchMode;
     
     Log(LOG_I, @"Number of supported controllers connected: %d", [ControllerSupport getGamepadCount]);
     Log(LOG_I, @"Multi-controller: %d", _multiController);

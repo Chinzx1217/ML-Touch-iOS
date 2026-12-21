@@ -87,6 +87,15 @@ static inline void MLXSendCombo(NSArray<NSNumber*>* keys) {
     });
 }
 
+// The PC's own screen on or off. Only the ML Touch helper on the PC listens for
+// these; other PCs ignore them. (Sunshine keeps Ctrl+Alt+Shift+F1..F13 for itself.)
+static inline void MLXSendPcScreen(BOOL on) {
+    NSNumber* key = !on ? @0x7D                    // F14: only this device
+                  : MLResFollow() == 2 ? @0x7E     // F15: both, the PC's resolution
+                                       : @0x7F;    // F16: both, this stream's resolution
+    MLXSendCombo(@[@0xA2, @0xA4, @0xA0, key]);
+}
+
 // Every key the pickers offer: name and Windows key code
 static NSArray<NSArray*>* MLXKeyboardKeyList(void) {
     NSMutableArray* list = [[NSMutableArray alloc] init];
@@ -818,13 +827,15 @@ static NSString* const MLXCustomKeysStore = @"mlCustomKeys";
 
 #pragma mark - See-through keyboard
 
-// A full keyboard drawn over the bottom of the stream. Keys are held for as
-// long as the finger stays on them (games can use it), several at once.
+// A keyboard drawn over the stream. Keys are held for as long as the finger
+// stays on them (games can use it), several at once.
 // Shift / Ctrl / Alt / Win latch: tap one, then the next key gets it.
+// Three layouts: a PC keyboard, a phone keyboard with big keys, and the phone
+// keyboard split in two halves for typing with both thumbs.
 @interface MLXGlassKeyboard : UIView
 @property (nonatomic, copy) void (^closed)(void);
 @property (nonatomic, copy) CGRect (^dockedFrame)(void);   // where it sits when docked at the bottom
-@property (nonatomic, copy) void (^layoutChanged)(void);   // moved, docked or undocked
+@property (nonatomic, copy) void (^layoutChanged)(void);   // moved, resized, docked or undocked
 @property (nonatomic) BOOL docked;
 - (CGSize)floatingSizeIn:(CGSize)host;
 - (void)releaseAll;
@@ -833,27 +844,117 @@ static NSString* const MLXCustomKeysStore = @"mlCustomKeys";
 // Where the keyboard was left when floating: fractions of the free space (absent = docked)
 static NSString* const MLXGlassXStore = @"mlKbX";
 static NSString* const MLXGlassYStore = @"mlKbY";
-#define MLX_KEY_IME_TOGGLE (-100)   // 中/英: a lone Shift tap, which switches Chinese/English in Windows pinyin IMEs
+// Its size when floating, fractions of the screen (absent = standard size)
+static NSString* const MLXGlassWStore = @"mlKbW";
+static NSString* const MLXGlassHStore = @"mlKbH";
+static NSString* const MLXGlassLayoutStore = @"mlKbLayout";
+#define MLX_KB_FULL  0
+#define MLX_KB_PHONE 1
+#define MLX_KB_SPLIT 2
+#define MLX_KEY_CLOSE 0
+#define MLX_KEY_PAGE  (-100)   // letters <-> symbols
+#define MLX_KEY_GAP   (-101)   // empty space, not a key
+#define MLX_KEY_SHIFTED 0x1000 // this key together with Shift, e.g. ! = Shift+1
 static const CGFloat MLXGlassBarH = 34;
+static const CGFloat MLXGlassGripH = 24;
 
 @implementation MLXGlassKeyboard {
-    NSMutableArray<UILabel*>* _keys;
+    NSArray* _rows;                         // rows of the layout shown now
+    NSInteger _layout;
+    BOOL _symbols;
+    NSMutableArray<UILabel*>* _keys;        // same order as the rows, gaps left out
     NSMapTable<UITouch*, UILabel*>* _fingers;
     NSMutableSet<NSNumber*>* _latched;
     UIView* _bar;
-    CFTimeInterval _imeDown;
+    UILabel* _gripLeft;
+    UILabel* _gripRight;
+    UILabel* _bubble;                       // the pressed character, large, above the finger
+    __weak UILabel* _bubbleKey;
     NSMutableArray<NSNumber*>* _sentMods;   // latched modifiers really held on the PC right now
 }
 
-static NSArray* MLXGlassRows(void) {
+static NSArray* MLXGlassFullRows(void) {
     // name, Windows key, width units
     return @[
         @[@[@"Esc", @0x1B, @1], @[@"1", @0x31, @1], @[@"2", @0x32, @1], @[@"3", @0x33, @1], @[@"4", @0x34, @1], @[@"5", @0x35, @1], @[@"6", @0x36, @1], @[@"7", @0x37, @1], @[@"8", @0x38, @1], @[@"9", @0x39, @1], @[@"0", @0x30, @1], @[@"-", @0xBD, @1], @[@"=", @0xBB, @1], @[@"⌫", @0x08, @1.5]],
         @[@[@"Tab", @0x09, @1.5], @[@"Q", @0x51, @1], @[@"W", @0x57, @1], @[@"E", @0x45, @1], @[@"R", @0x52, @1], @[@"T", @0x54, @1], @[@"Y", @0x59, @1], @[@"U", @0x55, @1], @[@"I", @0x49, @1], @[@"O", @0x4F, @1], @[@"P", @0x50, @1], @[@"[", @0xDB, @1], @[@"]", @0xDD, @1], @[@"\\", @0xDC, @1]],
         @[@[@"Caps", @0x14, @1.75], @[@"A", @0x41, @1], @[@"S", @0x53, @1], @[@"D", @0x44, @1], @[@"F", @0x46, @1], @[@"G", @0x47, @1], @[@"H", @0x48, @1], @[@"J", @0x4A, @1], @[@"K", @0x4B, @1], @[@"L", @0x4C, @1], @[@";", @0xBA, @1], @[@"'", @0xDE, @1], @[@"Enter", @0x0D, @1.75]],
         @[@[@"Shift", @0xA0, @2.25], @[@"Z", @0x5A, @1], @[@"X", @0x58, @1], @[@"C", @0x43, @1], @[@"V", @0x56, @1], @[@"B", @0x42, @1], @[@"N", @0x4E, @1], @[@"M", @0x4D, @1], @[@",", @0xBC, @1], @[@".", @0xBE, @1], @[@"/", @0xBF, @1], @[@"↑", @0x26, @1], @[@"Del", @0x2E, @1.25]],
-        @[@[@"Ctrl", @0xA2, @1.5], @[@"Win", @0x5B, @1.25], @[@"Alt", @0xA4, @1.25], @[@"中/英", @(MLX_KEY_IME_TOGGLE), @1.5], @[@"空格", @0x20, @5.0], @[@"←", @0x25, @1], @[@"↓", @0x28, @1], @[@"→", @0x27, @1], @[@"收起", @0, @1.25]],
+        @[@[@"Ctrl", @0xA2, @1.5], @[@"Win", @0x5B, @1.25], @[@"Alt", @0xA4, @1.25], @[@"空格", @0x20, @6.5], @[@"←", @0x25, @1], @[@"↓", @0x28, @1], @[@"→", @0x27, @1], @[@"收起", @(MLX_KEY_CLOSE), @1.25]],
     ];
+}
+
+// One key for each letter of the string (letters and digits: key code = capital letter)
+static NSArray* MLXGlassLetters(NSString* letters) {
+    NSMutableArray* row = [[NSMutableArray alloc] init];
+    for (NSUInteger i = 0; i < letters.length; i++) {
+        NSString* name = [letters substringWithRange:NSMakeRange(i, 1)];
+        [row addObject:@[name, @([[name uppercaseString] characterAtIndex:0]), @1]];
+    }
+    return row;
+}
+
+static NSArray* MLXGlassPhoneRows(BOOL symbols) {
+    NSArray* digits = MLXGlassLetters(@"1234567890");
+    NSArray* bottom = @[@[symbols ? @"字母" : @"符号", @(MLX_KEY_PAGE), @1.5], @[@",", @0xBC, @1], @[@"空格", @0x20, @4.5], @[@".", @0xBE, @1], @[@"Enter", @0x0D, @2]];
+    NSArray* shift = @[@[@"⇧", @0xA0, @1.5]];
+    NSArray* back = @[@[@"⌫", @0x08, @1.5]];
+    if (!symbols) {
+        NSArray* inset = @[@[@"", @(MLX_KEY_GAP), @0.5]];
+        return @[
+            digits,
+            MLXGlassLetters(@"qwertyuiop"),
+            [[inset arrayByAddingObjectsFromArray:MLXGlassLetters(@"asdfghjkl")] arrayByAddingObjectsFromArray:inset],
+            [[shift arrayByAddingObjectsFromArray:MLXGlassLetters(@"zxcvbnm")] arrayByAddingObjectsFromArray:back],
+            bottom,
+        ];
+    }
+    NSMutableArray* shifted = [[NSMutableArray alloc] init];
+    NSString* signs = @"!@#$%^&*()";
+    for (NSUInteger i = 0; i < signs.length; i++) {
+        [shifted addObject:@[[signs substringWithRange:NSMakeRange(i, 1)], @([digits[i][1] integerValue] | MLX_KEY_SHIFTED), @1]];
+    }
+    return @[
+        digits,
+        @[@[@"-", @0xBD, @1], @[@"=", @0xBB, @1], @[@"[", @0xDB, @1], @[@"]", @0xDD, @1], @[@"\\", @0xDC, @1], @[@";", @0xBA, @1], @[@"'", @0xDE, @1], @[@"/", @0xBF, @1], @[@"`", @0xC0, @1], @[@"?", @(0xBF | MLX_KEY_SHIFTED), @1]],
+        shifted,
+        [[shift arrayByAddingObjectsFromArray:@[@[@"←", @0x25, @1], @[@"↑", @0x26, @1], @[@"↓", @0x28, @1], @[@"→", @0x27, @1], @[@"Tab", @0x09, @1.5], @[@"Esc", @0x1B, @1.5]]] arrayByAddingObjectsFromArray:back],
+        bottom,
+    ];
+}
+
+// The phone rows cut in the middle, with an empty gap between the halves
+static NSArray* MLXGlassSplitRows(BOOL symbols) {
+    NSMutableArray* rows = [[NSMutableArray alloc] init];
+    NSArray* gap = @[@"", @(MLX_KEY_GAP), @3.5];
+    for (NSArray* row in MLXGlassPhoneRows(symbols)) {
+        double total = 0, sum = 0;
+        for (NSArray* item in row) {
+            total += [item[2] doubleValue];
+        }
+        NSMutableArray* cut = [[NSMutableArray alloc] init];
+        BOOL done = NO;
+        for (NSArray* item in row) {
+            double w = [item[2] doubleValue];
+            if (!done && [item[1] integerValue] == 0x20) {
+                // A space key for each thumb
+                [cut addObject:@[item[0], item[1], @(total / 2 - sum)]];
+                [cut addObject:gap];
+                [cut addObject:@[item[0], item[1], @(sum + w - total / 2)]];
+                done = YES;
+            }
+            else {
+                [cut addObject:item];
+                if (!done && sum + w >= total / 2 - 0.01) {
+                    [cut addObject:gap];
+                    done = YES;
+                }
+            }
+            sum += w;
+        }
+        [rows addObject:cut];
+    }
+    return rows;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -869,34 +970,90 @@ static NSArray* MLXGlassRows(void) {
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
         _keys = [[NSMutableArray alloc] init];
         _latched = [[NSMutableSet alloc] init];
+        _sentMods = [[NSMutableArray alloc] init];
         _fingers = [NSMapTable mapTableWithKeyOptions:(NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality)
                                          valueOptions:NSPointerFunctionsStrongMemory];
-        for (NSArray* row in MLXGlassRows()) {
-            for (NSArray* item in row) {
-                UILabel* key = [[UILabel alloc] init];
-                key.text = item[0];
-                key.tag = [item[1] integerValue];
-                key.textAlignment = NSTextAlignmentCenter;
-                key.textColor = [UIColor whiteColor];
-                key.shadowColor = [UIColor colorWithWhite:0.0 alpha:0.9];
-                key.shadowOffset = CGSizeMake(0, 1);
-                key.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.28];
-                key.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.5].CGColor;
-                key.layer.borderWidth = 1;
-                key.layer.cornerRadius = 7;
-                key.clipsToBounds = YES;
-                key.adjustsFontSizeToFitWidth = YES;
-                key.minimumScaleFactor = 0.5;
-                if (key.tag == MLX_KEY_IME_TOGGLE) {
-                    key.textColor = [UIColor colorWithRed:1.0 green:0.75 blue:0.30 alpha:1.0];
-                }
-                [_keys addObject:key];
-                [self addSubview:key];
-            }
-        }
+        NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+        _layout = [d objectForKey:MLXGlassLayoutStore] != nil ? MAX(0, MIN(2, [d integerForKey:MLXGlassLayoutStore])) : MLX_KB_PHONE;
         [self buildBar];
+        [self buildGrips];
+        [self buildKeys];
+
+        _bubble = [[UILabel alloc] init];
+        _bubble.hidden = YES;
+        _bubble.userInteractionEnabled = NO;
+        _bubble.textAlignment = NSTextAlignmentCenter;
+        _bubble.textColor = [UIColor whiteColor];
+        _bubble.backgroundColor = [UIColor colorWithRed:0.20 green:0.62 blue:1.00 alpha:0.95];
+        _bubble.layer.cornerRadius = 10;
+        _bubble.clipsToBounds = YES;
+        [self addSubview:_bubble];
     }
     return self;
+}
+
+- (void)buildKeys {
+    for (UILabel* key in _keys) {
+        [key removeFromSuperview];
+    }
+    [_keys removeAllObjects];
+    _rows = _layout == MLX_KB_FULL ? MLXGlassFullRows() : _layout == MLX_KB_PHONE ? MLXGlassPhoneRows(_symbols) : MLXGlassSplitRows(_symbols);
+    for (NSArray* row in _rows) {
+        for (NSArray* item in row) {
+            if ([item[1] integerValue] == MLX_KEY_GAP) {
+                continue;
+            }
+            UILabel* key = [[UILabel alloc] init];
+            key.text = item[0];
+            key.tag = [item[1] integerValue];
+            key.textAlignment = NSTextAlignmentCenter;
+            key.textColor = [UIColor whiteColor];
+            key.shadowColor = [UIColor colorWithWhite:0.0 alpha:0.9];
+            key.shadowOffset = CGSizeMake(0, 1);
+            key.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.28];
+            key.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.5].CGColor;
+            key.layer.borderWidth = 1;
+            key.layer.cornerRadius = 7;
+            key.clipsToBounds = YES;
+            key.adjustsFontSizeToFitWidth = YES;
+            key.minimumScaleFactor = 0.5;
+            [_keys addObject:key];
+            [self insertSubview:key atIndex:0];
+        }
+    }
+    [self showCase];
+    [self setNeedsLayout];
+}
+
+- (BOOL)isLetter:(UILabel*)key {
+    return key.tag >= 0x41 && key.tag <= 0x5A;
+}
+
+// Phone layouts show the letters the way they will be typed
+- (void)showCase {
+    if (_layout == MLX_KB_FULL) {
+        return;
+    }
+    BOOL upper = [_latched containsObject:@0xA0];
+    for (UILabel* key in _keys) {
+        if ([self isLetter:key]) {
+            key.text = upper ? [key.text uppercaseString] : [key.text lowercaseString];
+        }
+    }
+}
+
+- (void)nextLayout {
+    [self releaseAll];
+    _layout = (_layout + 1) % 3;
+    _symbols = NO;
+    [[NSUserDefaults standardUserDefaults] setInteger:_layout forKey:MLXGlassLayoutStore];
+    [self showLayoutName];
+    [self buildKeys];
+}
+
+- (void)showLayoutName {
+    NSString* name = _layout == MLX_KB_FULL ? @"布局：完整" : _layout == MLX_KB_PHONE ? @"布局：手机" : @"布局：分离";
+    [(MLXButton*)[_bar viewWithTag:4] setTitle:name forState:UIControlStateNormal];
 }
 
 // Top bar: drag it to move the keyboard anywhere; 贴底 puts it back at the bottom, 收起 hides it
@@ -926,23 +1083,97 @@ static NSArray* MLXGlassRows(void) {
         }
     }];
     hide.tag = 3;
-    for (MLXButton* button in @[dock, hide]) {
+    MLXButton* layout = [MLXButton buttonTitled:@"" tapped:^{ [weakSelf nextLayout]; }];
+    layout.tag = 4;
+    for (MLXButton* button in @[dock, hide, layout]) {
         button.titleLabel.font = [UIFont boldSystemFontOfSize:13];
         button.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.18];
         button.layer.cornerRadius = 8;
         [_bar addSubview:button];
     }
+    [self showLayoutName];
     UIPanGestureRecognizer* pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragged:)];
     pan.maximumNumberOfTouches = 1;
     [_bar addGestureRecognizer:pan];
 }
 
+// Both bottom corners of a floating keyboard: drag to resize
+- (void)buildGrips {
+    _gripLeft = [[UILabel alloc] init];
+    _gripRight = [[UILabel alloc] init];
+    _gripLeft.text = @"◣ 大小";
+    _gripRight.text = @"大小 ◢";
+    _gripLeft.textAlignment = NSTextAlignmentLeft;
+    _gripRight.textAlignment = NSTextAlignmentRight;
+    for (UILabel* grip in @[_gripLeft, _gripRight]) {
+        grip.font = [UIFont boldSystemFontOfSize:13];
+        grip.textColor = [UIColor colorWithWhite:1.0 alpha:0.85];
+        grip.shadowColor = [UIColor blackColor];
+        grip.shadowOffset = CGSizeMake(0, 1);
+        grip.userInteractionEnabled = YES;
+        UIPanGestureRecognizer* pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(resized:)];
+        pan.maximumNumberOfTouches = 1;
+        [grip addGestureRecognizer:pan];
+        [self addSubview:grip];
+    }
+}
+
 - (CGSize)floatingSizeIn:(CGSize)host {
+    NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+    if ([d objectForKey:MLXGlassWStore] != nil && [d objectForKey:MLXGlassHStore] != nil) {
+        return CGSizeMake(round(MAX(MIN(300, host.width), MIN(host.width, [d doubleForKey:MLXGlassWStore] * host.width))),
+                          round(MAX(170, MIN(host.height, [d doubleForKey:MLXGlassHStore] * host.height))));
+    }
     // Smaller than docked so it can really be moved around
     if (host.width > host.height) {
         return CGSizeMake(round(host.width * 0.72), round(host.height * 0.40));
     }
     return CGSizeMake(host.width, round(host.height * 0.30));
+}
+
+- (void)resized:(UIPanGestureRecognizer*)pan {
+    UIView* host = self.superview;
+    if (host == nil || self.docked) {
+        return;
+    }
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        [self releaseAll];
+    }
+    CGPoint move = [pan translationInView:host];
+    [pan setTranslation:CGPointZero inView:host];
+    CGRect f = self.frame;
+    CGFloat minW = MIN(300, host.bounds.size.width);
+    CGFloat right = CGRectGetMaxX(f);
+    if (pan.view == _gripRight) {
+        f.size.width = MAX(minW, MIN(host.bounds.size.width - f.origin.x, f.size.width + move.x));
+    }
+    else {
+        // The right edge stays where it is
+        f.size.width = MAX(minW, MIN(right, f.size.width - move.x));
+        f.origin.x = right - f.size.width;
+    }
+    f.size.height = MAX(170, MIN(host.bounds.size.height - f.origin.y, f.size.height + move.y));
+    self.frame = f;
+    [self clampInside];
+    [self setNeedsLayout];
+    if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
+        NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+        [d setDouble:self.frame.size.width / host.bounds.size.width forKey:MLXGlassWStore];
+        [d setDouble:self.frame.size.height / host.bounds.size.height forKey:MLXGlassHStore];
+        [self savePlace];
+    }
+}
+
+- (void)savePlace {
+    UIView* host = self.superview;
+    CGFloat freeW = MAX(1, host.bounds.size.width - self.frame.size.width);
+    CGFloat freeH = MAX(1, host.bounds.size.height - self.frame.size.height);
+    NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+    [d setDouble:self.frame.origin.x / freeW forKey:MLXGlassXStore];
+    [d setDouble:self.frame.origin.y / freeH forKey:MLXGlassYStore];
+    if (self.layoutChanged != nil) {
+        self.layoutChanged();
+    }
 }
 
 - (void)dragged:(UIPanGestureRecognizer*)pan {
@@ -974,14 +1205,7 @@ static NSArray* MLXGlassRows(void) {
     self.frame = f;
     [self clampInside];
     if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
-        CGFloat freeW = MAX(1, host.bounds.size.width - self.frame.size.width);
-        CGFloat freeH = MAX(1, host.bounds.size.height - self.frame.size.height);
-        NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
-        [d setDouble:self.frame.origin.x / freeW forKey:MLXGlassXStore];
-        [d setDouble:self.frame.origin.y / freeH forKey:MLXGlassYStore];
-        if (self.layoutChanged != nil) {
-            self.layoutChanged();
-        }
+        [self savePlace];
     }
 }
 
@@ -1016,42 +1240,60 @@ static NSArray* MLXGlassRows(void) {
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    NSArray* rows = MLXGlassRows();
     CGFloat pad = 6, gap = 5;
-    CGFloat bw = self.bounds.size.width;
+    CGFloat bw = self.bounds.size.width, bh = self.bounds.size.height;
     _bar.frame = CGRectMake(0, 0, bw, MLXGlassBarH);
-    [_bar viewWithTag:1].frame = CGRectMake(100, 0, MAX(0, bw - 200), MLXGlassBarH);
-    [_bar viewWithTag:2].frame = CGRectMake(6, 4, 86, MLXGlassBarH - 8);
-    [_bar viewWithTag:3].frame = CGRectMake(bw - 92, 4, 86, MLXGlassBarH - 8);
+    CGFloat small = MIN(86, (bw - 24) / 3 - 4);   // three buttons always fit
+    [_bar viewWithTag:2].frame = CGRectMake(6, 4, small, MLXGlassBarH - 8);
+    [_bar viewWithTag:3].frame = CGRectMake(bw - small - 6, 4, small, MLXGlassBarH - 8);
+    [_bar viewWithTag:4].frame = CGRectMake(bw - small * 2 - 14, 4, small, MLXGlassBarH - 8);
+    CGFloat gripX = small + 14;
+    [_bar viewWithTag:1].frame = CGRectMake(gripX, 0, MAX(0, bw - small * 2 - 22 - gripX), MLXGlassBarH);
     [_bar viewWithTag:2].hidden = self.docked;
+    _gripLeft.hidden = _gripRight.hidden = self.docked;
+    CGFloat bottom = self.docked ? 0 : MLXGlassGripH;
+    _gripLeft.frame = CGRectMake(8, bh - MLXGlassGripH, 90, MLXGlassGripH);
+    _gripRight.frame = CGRectMake(bw - 98, bh - MLXGlassGripH, 90, MLXGlassGripH);
+
     CGFloat top = MLXGlassBarH;
-    CGFloat rowH = (self.bounds.size.height - top - pad * 2 - gap * (rows.count - 1)) / rows.count;
+    CGFloat rowH = (bh - top - bottom - pad * 2 - gap * (_rows.count - 1)) / _rows.count;
     NSUInteger index = 0;
-    for (NSUInteger r = 0; r < rows.count; r++) {
-        NSArray* row = rows[r];
+    for (NSUInteger r = 0; r < _rows.count; r++) {
+        NSArray* row = _rows[r];
         CGFloat units = 0;
         for (NSArray* item in row) {
             units += [item[2] doubleValue];
         }
-        CGFloat unitW = (self.bounds.size.width - pad * 2 - gap * (row.count - 1)) / units;
+        CGFloat unitW = (bw - pad * 2 - gap * (row.count - 1)) / units;
         CGFloat x = pad;
         for (NSArray* item in row) {
             CGFloat w = unitW * [item[2] doubleValue];
-            UILabel* key = _keys[index++];
-            key.frame = CGRectMake(x, top + pad + r * (rowH + gap), w, rowH);
-            key.font = [UIFont systemFontOfSize:MIN(20, rowH * 0.42)];
+            if ([item[1] integerValue] != MLX_KEY_GAP) {
+                UILabel* key = _keys[index++];
+                key.frame = CGRectMake(x, top + pad + r * (rowH + gap), w, rowH);
+                key.font = [UIFont systemFontOfSize:MIN(_layout == MLX_KB_FULL ? 20 : 24, rowH * (_layout == MLX_KB_FULL ? 0.42 : 0.5))];
+            }
             x += w + gap;
         }
     }
 }
 
+// The key under the finger, or the nearest one: a touch between two keys is never lost.
+// (Far from every key, such as the middle of the split layout, is no key.)
 - (UILabel*)keyAt:(CGPoint)p {
+    UILabel* best = nil;
+    CGFloat bestDistance = 14 * 14;
     for (UILabel* key in _keys) {
-        if (CGRectContainsPoint(CGRectInset(key.frame, -2, -2), p)) {
-            return key;
+        CGRect f = key.frame;
+        CGFloat dx = MAX(0, MAX(CGRectGetMinX(f) - p.x, p.x - CGRectGetMaxX(f)));
+        CGFloat dy = MAX(0, MAX(CGRectGetMinY(f) - p.y, p.y - CGRectGetMaxY(f)));
+        CGFloat distance = dx * dx + dy * dy;
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            best = key;
         }
     }
-    return nil;
+    return best;
 }
 
 - (BOOL)isModifier:(NSInteger)vk {
@@ -1070,12 +1312,22 @@ static NSArray* MLXGlassRows(void) {
     key.backgroundColor = on ? [UIColor colorWithRed:0.20 green:0.62 blue:1.00 alpha:0.65] : [UIColor colorWithWhite:0.0 alpha:0.28];
 }
 
+- (void)showBubbleFor:(UILabel*)key {
+    if (_layout == MLX_KB_FULL || key.text.length != 1 || key.tag <= 0 || key.tag == 0x08) {
+        return;
+    }
+    CGFloat w = MAX(key.frame.size.width * 1.3, 44), h = MAX(key.frame.size.height * 1.15, 46);
+    _bubble.text = key.text;
+    _bubble.font = [UIFont boldSystemFontOfSize:MIN(34, h * 0.6)];
+    CGFloat x = MAX(0, MIN(self.bounds.size.width - w, CGRectGetMidX(key.frame) - w / 2));
+    _bubble.frame = CGRectMake(x, CGRectGetMinY(key.frame) - h - 4, w, h);
+    _bubble.hidden = NO;
+    _bubbleKey = key;
+}
+
 // Latched modifiers are only sent while a real key is down, so nothing is
 // left held on the PC while the keyboard waits (or after it is closed)
 - (void)pressLatched {
-    if (_sentMods == nil) {
-        _sentMods = [[NSMutableArray alloc] init];
-    }
     char mods = 0;
     for (NSNumber* vk in _latched) {
         if (![_sentMods containsObject:vk]) {
@@ -1101,6 +1353,29 @@ static NSArray* MLXGlassRows(void) {
             [self light:key on:NO];
         }
     }
+    [self showCase];
+}
+
+- (void)keyDown:(NSInteger)tag {
+    [self pressLatched];
+    if (tag & MLX_KEY_SHIFTED) {
+        // ! @ # and so on: Shift for just this key
+        MLXSendKey(0xA0, YES, MODIFIER_SHIFT);
+        MLXSendKey(tag & 0xFFF, YES, [self latchedModifiers] | MODIFIER_SHIFT);
+        return;
+    }
+    MLXSendKey(tag, YES, [self latchedModifiers]);
+}
+
+- (void)keyUp:(NSInteger)tag {
+    if (tag & MLX_KEY_SHIFTED) {
+        MLXSendKey(tag & 0xFFF, NO, [self latchedModifiers] | MODIFIER_SHIFT);
+        if (![_sentMods containsObject:@0xA0]) {
+            MLXSendKey(0xA0, NO, [self latchedModifiers]);
+        }
+        return;
+    }
+    MLXSendKey(tag, NO, [self latchedModifiers]);
 }
 
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
@@ -1110,22 +1385,21 @@ static NSArray* MLXGlassRows(void) {
             continue;
         }
         NSInteger vk = key.tag;
-        if (vk == MLX_KEY_IME_TOGGLE) {
-            // Decided when the finger lifts: short tap or long press
-            _imeDown = CACurrentMediaTime();
-            [_fingers setObject:key forKey:touch];
-            [self light:key on:YES];
-            continue;
-        }
-        if (vk == 0) {
+        if (vk == MLX_KEY_CLOSE) {
             [self releaseAll];
             if (self.closed != nil) {
                 self.closed();
             }
             return;
         }
+        if (vk == MLX_KEY_PAGE) {
+            [self releaseAll];
+            _symbols = !_symbols;
+            [self buildKeys];
+            return;
+        }
         if ([self isModifier:vk]) {
-            // Latch on, or off again with a second tap (kept on the iPad only)
+            // Latch on, or off again with a second tap (kept on this device only)
             if ([_latched containsObject:@(vk)]) {
                 [_latched removeObject:@(vk)];
                 [self light:key on:NO];
@@ -1134,12 +1408,13 @@ static NSArray* MLXGlassRows(void) {
                 [_latched addObject:@(vk)];
                 [self light:key on:YES];
             }
+            [self showCase];
             continue;
         }
         [_fingers setObject:key forKey:touch];
         [self light:key on:YES];
-        [self pressLatched];
-        MLXSendKey(vk, YES, [self latchedModifiers]);
+        [self showBubbleFor:key];
+        [self keyDown:vk];
     }
 }
 
@@ -1151,19 +1426,10 @@ static NSArray* MLXGlassRows(void) {
         }
         [_fingers removeObjectForKey:touch];
         [self light:key on:NO];
-        if (key.tag == MLX_KEY_IME_TOGGLE) {
-            if (CACurrentMediaTime() - _imeDown < 0.5) {
-                // Tap: Chinese/English inside the PC's pinyin IME (a lone Shift,
-                // like Google Pinyin / Microsoft Pinyin / Sogou)
-                MLXSendCombo(@[@0xA0]);
-            }
-            else {
-                // Long press: Win+Space, the next input language (e.g. English -> 微软拼音)
-                MLXSendCombo(@[@0x5B, @0x20]);
-            }
-            continue;
+        if (key == _bubbleKey) {
+            _bubble.hidden = YES;
         }
-        MLXSendKey(key.tag, NO, [self latchedModifiers]);
+        [self keyUp:key.tag];
         // A latched modifier lasts for one key
         if (_fingers.count == 0 && _latched.count > 0) {
             [self unlatchAll];
@@ -1182,12 +1448,11 @@ static NSArray* MLXGlassRows(void) {
 - (void)releaseAll {
     for (UITouch* touch in [[_fingers keyEnumerator] allObjects]) {
         UILabel* key = [_fingers objectForKey:touch];
-        if (key.tag != MLX_KEY_IME_TOGGLE) {
-            MLXSendKey(key.tag, NO, 0);
-        }
+        [self keyUp:key.tag];
         [self light:key on:NO];
     }
     [_fingers removeAllObjects];
+    _bubble.hidden = YES;
     [self unlatchAll];
 }
 
@@ -1801,6 +2066,7 @@ static NSString* const MLXMotionStateNotification = @"MLXMotionStateNotification
 @property (nonatomic, weak) MLXCustomKeysView* customKeys;
 @property (nonatomic, copy) void (^customKeysSwitched)(BOOL on);
 @property (nonatomic, copy) void (^perfChanged)(void);
+@property (nonatomic, copy) void (^fetchPcScreen)(void (^done)(NSInteger screens));  // real monitors on the PC, -1 = no helper
 @property (nonatomic, copy) void (^statusChanged)(void);   // clock / battery at the top left switched
 @property (nonatomic, copy) void (^gyroChanged)(void);
 @property (nonatomic, copy) void (^handleLookChanged)(void);
@@ -1827,6 +2093,9 @@ static NSString* const MLXHandleYStore = @"mlHandleY";       // centre, fraction
     UILabel* _info;
     MLXButton* _clock;
     MLXButton* _battery;
+    MLXButton* _pcTile;
+    NSInteger _pcScreens;      // -2 = not known yet
+    BOOL _pcAsking;
     BOOL _open;
     NSTimer* _timer;
 
@@ -1885,6 +2154,7 @@ static inline void MLXLayoutHandleBar(UIView* bar, BOOL left) {
 
         NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
         _gyroStartMode = MLGyroMode();
+        _pcScreens = -2;
         _left = [d integerForKey:MLXHandleSideStore] == 1;
         _handleY = [d objectForKey:MLXHandleYStore] != nil ? [d doubleForKey:MLXHandleYStore] : 0.5;
 
@@ -1967,6 +2237,7 @@ static inline void MLXLayoutHandleBar(UIView* bar, BOOL left) {
         [view removeFromSuperview];
     }
     _altTab = nil;
+    _pcTile = nil;
     _endButton = nil;
     _endArmed = NO;
 }
@@ -2036,10 +2307,11 @@ static inline void MLXLayoutHandleBar(UIView* bar, BOOL left) {
     NSInteger keyMode = now == ML_TOUCH_KEYS_SHOOTER ? ML_TOUCH_KEYS_SHOOTER : ML_TOUCH_KEYS_ACTION;
     NSArray* modes = @[@[@"多点触控", @(ML_TOUCH_NATIVE)],
                        @[@"鼠标·点击", @(ML_TOUCH_ABSOLUTE)],
-                       @[@"鼠标·触控板", @(ML_TOUCH_TRACKPAD)],
+                       @[@"触控板", @(ML_TOUCH_TRACKPAD)],
+                       @[@"触控板\n＋手柄", @(ML_TOUCH_TRACKPAD_PAD)],
                        @[@"按键层", @(keyMode)]];
     CGFloat mx0 = 14, mgap = 6;
-    CGFloat mw = (pw - mx0 * 2 - mgap * 3) / 4;
+    CGFloat mw = (pw - mx0 * 2 - mgap * (modes.count - 1)) / modes.count;
     for (NSUInteger i = 0; i < modes.count; i++) {
         NSInteger mode = [modes[i][1] integerValue];
         MLXButton* chip = [MLXButton buttonTitled:modes[i][0] tapped:^{
@@ -2049,6 +2321,7 @@ static inline void MLXLayoutHandleBar(UIView* bar, BOOL left) {
             [weakSelf showMainPage];
         }];
         chip.frame = CGRectMake(mx0 + i * (mw + mgap), 96, mw, 38);
+        chip.titleLabel.font = [UIFont boldSystemFontOfSize:12];
         chip.chosen = (mode == now);
         [_scroll addSubview:chip];
     }
@@ -2086,7 +2359,11 @@ static inline void MLXLayoutHandleBar(UIView* bar, BOOL left) {
     MLXButton* perf = [MLXButton buttonTitled:@"▤\n性能显示" tapped:^{ [weakSelf showPerfPage]; }];
     perf.chosen = MLPerfOn();
     MLXButton* handles = [MLXButton buttonTitled:@"⚙\n把手" tapped:^{ [weakSelf showHandlePage]; }];
-    y = [self addTiles:@[keyboard, win, _altTab, more, picture, custom, gyro, perf, handles] y:y height:72];
+    _pcTile = [MLXButton buttonTitled:@"" tapped:^{ [weakSelf togglePcScreen]; }];
+    [self showPcTile];
+    MLXButton* follow = [MLXButton buttonTitled:@"⛶ 跟随\n客户端分辨率" tapped:^{ [weakSelf toggleFollow]; }];
+    follow.chosen = MLResFollow() == 1;
+    y = [self addTiles:@[keyboard, win, _altTab, more, picture, custom, gyro, perf, handles, _pcTile, follow] y:y height:72];
 
     [self addLabel:@"键盘：长按 = 透明键盘 · 自定义按键：长按 = 编辑" y:y size:11 bold:NO alpha:0.45];
     y += 26;
@@ -2158,10 +2435,10 @@ static inline void MLXLayoutHandleBar(UIView* bar, BOOL left) {
     CGFloat pw = _panel.bounds.size.width;
     [self addLabel:@"画质（改完点「应用」，几秒内重新连上）" y:60 size:15 bold:YES alpha:1.0];
 
-    CGSize device = MLDeviceStreamSize();
+    CGSize device = MLDeviceStreamSize(), pc = MLPcStreamSize();
     NSArray* resolutions = @[
         @[[NSString stringWithFormat:@"跟随本机\n%d×%d", (int)device.width, (int)device.height], @(device.width), @(device.height), @1],
-        @[@"跟随电脑\n1920×1080", @1920, @1080, @2],
+        @[[NSString stringWithFormat:@"跟随电脑\n%d×%d", (int)pc.width, (int)pc.height], @(pc.width), @(pc.height), @2],
         @[@"省电 4:3\n1440×1080", @1440, @1080, @0],
         @[@"1024×768", @1024, @768, @0],
         @[@"1280×720", @1280, @720, @0],
@@ -2605,6 +2882,53 @@ static inline void MLXLayoutHandleBar(UIView* bar, BOOL left) {
     }
 }
 
+// Ask the PC how many real monitors it has; the tile stays grey until it answers
+- (void)askPcScreen {
+    if (_pcAsking || self.fetchPcScreen == nil) {
+        return;
+    }
+    _pcAsking = YES;
+    __weak MLXSideBar* weakSelf = self;
+    self.fetchPcScreen(^(NSInteger screens) {
+        MLXSideBar* strongSelf = weakSelf;
+        if (strongSelf != nil) {
+            strongSelf->_pcAsking = NO;
+            strongSelf->_pcScreens = screens;
+            [strongSelf showPcTile];
+        }
+    });
+}
+
+- (void)showPcTile {
+    BOOL usable = _pcScreens > 0, on = MLPcScreenOn();
+    NSString* state = _pcScreens == -2 ? @"检查中" : _pcScreens < 0 ? @"电脑没装助手" : _pcScreens == 0 ? @"没接屏幕" : on ? @"开" : @"关";
+    [_pcTile setTitle:[@"电脑屏幕\n" stringByAppendingString:state] forState:UIControlStateNormal];
+    _pcTile.enabled = usable;
+    _pcTile.alpha = usable ? 1.0 : 0.4;
+    _pcTile.chosen = usable && on;
+}
+
+- (void)togglePcScreen {
+    BOOL on = !MLPcScreenOn();
+    [[NSUserDefaults standardUserDefaults] setInteger:on ? 1 : 0 forKey:ML_PC_SCREEN_KEY];
+    MLXSendPcScreen(on);
+    [self showPcTile];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(askPcScreen) object:nil];
+    [self performSelector:@selector(askPcScreen) withObject:nil afterDelay:3.0];
+}
+
+// This device's resolution, or the PC's again. The stream reconnects by itself.
+- (void)toggleFollow {
+    BOOL client = MLResFollow() != 1;
+    [[NSUserDefaults standardUserDefaults] setInteger:client ? 1 : 2 forKey:ML_RES_FOLLOW_KEY];
+    CGSize size = client ? MLDeviceStreamSize() : MLPcStreamSize();
+    int fps = self.currentFps != nil ? self.currentFps() : 60, kbps = self.currentKbps != nil ? self.currentKbps() : 20000;
+    [self close];
+    if (self.reconnect != nil) {
+        self.reconnect((int)size.width, (int)size.height, fps, kbps);
+    }
+}
+
 - (void)toggleStatusKey:(NSString*)key {
     [[NSUserDefaults standardUserDefaults] setBool:!MLBoolSetting(key, NO) forKey:key];
     _clock.chosen = MLClockOn();
@@ -2685,6 +3009,7 @@ static inline void MLXLayoutHandleBar(UIView* bar, BOOL left) {
     if (open) {
         [self showMainPage];
         [self refreshStatus];
+        [self askPcScreen];
         [_timer invalidate];
         _timer = [NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(refreshStatus) userInfo:nil repeats:YES];
         _panel.frame = [self panelRectOpen:NO];
