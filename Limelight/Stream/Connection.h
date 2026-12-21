@@ -38,6 +38,8 @@ BOOL MLPerfGet(video_stats_t* lastSecond, ml_render_stats_t* render);
 
 -(id) initWithConfig:(StreamConfiguration*)config renderer:(VideoDecoderRenderer*)myRenderer connectionCallbacks:(id<ConnectionCallbacks>)callbacks;
 -(void) terminate;
+// Touch mod: blocks until every terminated connection is really closed (not on the main thread)
++(void) waitUntilClosed;
 -(void) main;
 -(BOOL) getVideoStats:(video_stats_t*)stats;
 -(NSString*) getActiveCodecName;

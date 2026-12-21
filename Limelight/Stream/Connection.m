@@ -32,6 +32,18 @@
 }
 
 static NSLock* initLock;
+
+// Touch mod: connections being closed right now. The renderer and callbacks above
+// are shared, so a new connection must not be made before the old one is gone.
+static dispatch_group_t mlClosing(void)
+{
+    static dispatch_group_t group;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        group = dispatch_group_create();
+    });
+    return group;
+}
 static OpusMSDecoder* opusDecoder;
 static id<ConnectionCallbacks> _callbacks;
 static int lastFrameNumber;
@@ -413,11 +425,16 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
     // We dispatch this async to get out because this can be invoked
     // on a thread inside common and we don't want to deadlock. It also avoids
     // blocking on the caller's thread waiting to acquire initLock.
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+    dispatch_group_async(mlClosing(), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
         [initLock lock];
         LiStopConnection();
         [initLock unlock];
     });
+}
+
++(void) waitUntilClosed
+{
+    dispatch_group_wait(mlClosing(), dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
 }
 
 -(id) initWithConfig:(StreamConfiguration*)config renderer:(VideoDecoderRenderer*)myRenderer connectionCallbacks:(id<ConnectionCallbacks>)callbacks

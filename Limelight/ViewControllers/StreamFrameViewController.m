@@ -405,6 +405,7 @@
     _streamMan = nil;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
         [old stopStream];
+        [Connection waitUntilClosed];
         // Give the PC a moment to close the old session before resuming
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             NSMutableArray* controllers = [nav.viewControllers mutableCopy];

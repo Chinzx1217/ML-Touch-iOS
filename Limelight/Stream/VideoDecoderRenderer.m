@@ -174,7 +174,10 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         __block int ret = DR_OK;
         // The display layer belongs to the main thread, like in the normal path
         dispatch_sync(dispatch_get_main_queue(), ^{
-            ret = DrSubmitDecodeUnit(du);
+            // (stopping: the picture is going away, just give the frame back)
+            if (!self->_ultraStop) {
+                ret = DrSubmitDecodeUnit(du);
+            }
         });
         LiCompleteVideoFrame(handle, ret);
     }
@@ -187,11 +190,13 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     if (_ultraLow) {
         _ultraStop = YES;
         LiWakeWaitForVideoFrame();
-        // The frame queue is freed after this returns, so let the thread finish
-        // first. Never called on the main thread (the connection stops on a
-        // background queue), but never wait forever either.
+        // The frame queue is freed after this returns, so the thread has to be
+        // finished first, however busy the main thread is (giving up after a second
+        // crashed: the thread read freed frames). Never called on the main thread:
+        // the connection stops on a background queue.
         if (_ultraDone != nil && ![NSThread isMainThread]) {
-            dispatch_semaphore_wait(_ultraDone, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
+            dispatch_semaphore_wait(_ultraDone, DISPATCH_TIME_FOREVER);
+            _ultraDone = nil;
         }
         return;
     }
